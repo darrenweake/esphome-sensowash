@@ -18,6 +18,8 @@ BUTTONS = {
     # holiday_mode (0x62 [01]) is now a stateful switch on the switch platform.
     "tank_drain_en1717": (0x62, [0x00], True),
     "descaling": (0x63, [], True),
+    "eco_flush": (0x0C, [], False),
+    "full_flush": (0x0B, [], False),
 }
 
 # Wash-start buttons: dynamic payload packed from the hub's cached params. key -> wash kind.

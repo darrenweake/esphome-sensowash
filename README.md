@@ -43,7 +43,7 @@ straight from the checkout. Follow the step-by-step setup below.
 components/sensowash_serial/
 ├── __init__.py            # hub: schema, codegen, ble_client wiring, connect/disconnect triggers
 ├── sensowash_serial.{h,cpp}  # handshake state machine, frame build/parse, command queue, parsers
-├── button/                # lid toggle, nozzle clean, holiday mode, descaling (diagnostic)
+├── button/                # lid toggle, nozzle clean, holiday mode, descaling (diagnostic), eco/full flush
 ├── switch/                # auto lid open/close, feedback tones, energy saving
 ├── select/                # night light, dryer, seat temperature
 ├── sensor/                # descaling remaining (days)
@@ -165,6 +165,7 @@ like first-time pairing (see [Pair with the toilet](#4-pair-with-the-toilet) abo
 | button | Nozzle Self-Clean / Manual Clean | `0x60` / `0x61` |
 | button | Holiday Mode / Tank Drain (EN1717) | `0x62 [01]` / `0x62 [00]` |
 | button | Start Descaling | `0x63` |
+| button | Eco Flush / Full Flush | `0x0C` / `0x0B` |
 | switch | Auto Lid Open / Close | `0x43` / `0x44`, state from func config byte1 bit0/1 |
 | switch | Feedback Tones | `0x40`, state from func config byte0 bit0 |
 | switch | Energy Saving | `0x47`, optimistic tracking (see note) |

@@ -120,6 +120,10 @@ button:
       name: "Nozzle Self-Clean"
     nozzle_manual_clean:
       name: "Nozzle Manual Clean"
+    eco_flush:
+      name: "Eco Flush"
+    full_flush:
+      name: "Full Flush"
     descaling:
       name: "⚠️ Start Descaling"
   - platform: restart
