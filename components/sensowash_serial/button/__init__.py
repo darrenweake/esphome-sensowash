@@ -20,6 +20,10 @@ BUTTONS = {
     "descaling": (0x63, [], True),
     "eco_flush": (0x0C, [], False),
     "full_flush": (0x0B, [], False),
+    "odor_extraction": (0x0D, [], False),
+    # Fire-and-forget factory reset: wipes ALL toilet settings back to defaults. Diagnostic-tier and
+    # not named "Reset" alone so it isn't mistaken for a harmless button in the entity list.
+    "factory_reset": (0x5E, [], True),
 }
 
 # Wash-start buttons: dynamic payload packed from the hub's cached params. key -> wash kind.

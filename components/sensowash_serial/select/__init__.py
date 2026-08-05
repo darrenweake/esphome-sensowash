@@ -20,12 +20,25 @@ CONF_SEAT_TEMPERATURE = "seat_temperature"
 CONF_WATER_FLOW = "water_flow"
 CONF_NOZZLE_POSITION = "nozzle_position"
 CONF_WASH_WATER_TEMPERATURE = "wash_water_temperature"
+CONF_ODOR_EXTRACTION_DELAY = "odor_extraction_delay"
+CONF_PROXIMITY_SENSITIVITY = "proximity_sensitivity"
+CONF_WATER_HARDNESS = "water_hardness"
 
 NIGHT_LIGHT_OPTIONS = ["Off", "On", "Auto"]
 TEMP_OPTIONS = ["Off", "Low", "Warm", "Hot"]
 WATER_FLOW_OPTIONS = ["Low", "Medium", "High"]
 NOZZLE_OPTIONS = ["1", "2", "3", "4", "5"]
 WASH_TEMP_OPTIONS = ["Off", "Low", "Medium", "High"]
+ODOR_EXTRACTION_DELAY_OPTIONS = ["Off", "Delay 1", "Delay 2"]
+PROXIMITY_OPTIONS = ["Near", "Medium", "Far"]
+WATER_HARDNESS_OPTIONS = ["Low", "Medium", "Hard"]
+
+# simple opcode-indexed selects: key -> (options, opcode, hub setter)
+INDEX_SELECTS = {
+    CONF_ODOR_EXTRACTION_DELAY: (ODOR_EXTRACTION_DELAY_OPTIONS, 0x48, "set_deodorization_delay_select"),
+    CONF_PROXIMITY_SENSITIVITY: (PROXIMITY_OPTIONS, 0x49, "set_proximity_select"),
+    CONF_WATER_HARDNESS: (WATER_HARDNESS_OPTIONS, 0x67, "set_water_hardness_select"),
+}
 
 # wash-param selects: key -> (options, hub kind 1=flow 2=nozzle 3=water-temp)
 WASH_SELECTS = {
@@ -47,6 +60,12 @@ CONFIG_SCHEMA = cv.Schema(
         **{
             cv.Optional(key): select.select_schema(SensowashIndexSelect)
             for key in WASH_SELECTS
+        },
+        **{
+            cv.Optional(key): select.select_schema(
+                SensowashIndexSelect, entity_category=ENTITY_CATEGORY_CONFIG
+            )
+            for key in INDEX_SELECTS
         },
     }
 )
@@ -88,3 +107,10 @@ async def to_code(config):
             await cg.register_parented(sel, parent)
             cg.add(sel.set_wash_param(kind))
             cg.add(getattr(parent, wash_select_setters[kind])(sel))  # so persisted values show on connect
+
+    for key, (opts, opcode, setter) in INDEX_SELECTS.items():
+        if key in config:
+            sel = await select.new_select(config[key], options=opts)
+            await cg.register_parented(sel, parent)
+            cg.add(sel.set_opcode(opcode))
+            cg.add(getattr(parent, setter)(sel))

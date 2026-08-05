@@ -94,6 +94,13 @@ class SensowashSerial : public ble_client::BLEClientNode, public Component {
   void set_water_flow_select(select::Select *s) { this->water_flow_select_ = s; }
   void set_nozzle_position_select(select::Select *s) { this->nozzle_position_select_ = s; }
   void set_wash_water_temp_select(select::Select *s) { this->wash_water_temp_select_ = s; }
+  void set_deodorizing_binary_sensor(binary_sensor::BinarySensor *s) { this->deodorizing_bsensor_ = s; }
+  void set_auto_flush_switch(switch_::Switch *s) { this->auto_flush_switch_ = s; }
+  void set_auto_preflush_switch(switch_::Switch *s) { this->auto_preflush_switch_ = s; }
+  void set_auto_deodorization_switch(switch_::Switch *s) { this->auto_deodorization_switch_ = s; }
+  void set_deodorization_delay_select(select::Select *s) { this->deodorization_delay_select_ = s; }
+  void set_proximity_select(select::Select *s) { this->proximity_select_ = s; }
+  void set_water_hardness_select(select::Select *s) { this->water_hardness_select_ = s; }
   void set_status_led(light::LightState *l) { this->status_led_ = l; }
 
   void add_on_connect_trigger(Trigger<> *t) { this->on_connect_triggers_.push_back(t); }
@@ -213,6 +220,13 @@ class SensowashSerial : public ble_client::BLEClientNode, public Component {
   select::Select *water_flow_select_{nullptr};
   select::Select *nozzle_position_select_{nullptr};
   select::Select *wash_water_temp_select_{nullptr};
+  binary_sensor::BinarySensor *deodorizing_bsensor_{nullptr};
+  switch_::Switch *auto_flush_switch_{nullptr};
+  switch_::Switch *auto_preflush_switch_{nullptr};
+  switch_::Switch *auto_deodorization_switch_{nullptr};
+  select::Select *deodorization_delay_select_{nullptr};
+  select::Select *proximity_select_{nullptr};
+  select::Select *water_hardness_select_{nullptr};
 
   // ---- onboard RGB status LED ----
   light::LightState *status_led_{nullptr};

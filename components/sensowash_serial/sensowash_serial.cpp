@@ -42,6 +42,7 @@ static const uint8_t OP_REQ_SERIAL = 0x58;
 static const uint8_t OP_REQ_HW_VERSION = 0x5A;
 static const uint8_t OP_REQ_DESCALING_STATE = 0x64;
 static const uint8_t OP_REQ_DESCALING_REMAINING = 0x69;
+static const uint8_t OP_REQ_WATER_HARDNESS = 0x68;
 
 // Notify opcodes (received on NOTIFY_UUID).
 static const uint8_t OP_TIME_REQUEST = 0x2A;
@@ -53,6 +54,7 @@ static const uint8_t OP_RESP_SERIAL = 0x59;
 static const uint8_t OP_RESP_HW_VERSION = 0x5B;
 static const uint8_t OP_RESP_DESCALING_STATE = 0x65;
 static const uint8_t OP_RESP_DESCALING_REMAINING = 0x66;
+static const uint8_t OP_RESP_WATER_HARDNESS = 0x67;
 
 static const uint32_t HANDSHAKE_TIMEOUT_MS = 15000;
 
@@ -515,6 +517,7 @@ void SensowashSerial::send_initial_polls_() {
   this->enqueue_command(OP_REQ_ERROR_CODES);
   this->enqueue_command(OP_REQ_DESCALING_STATE);
   this->enqueue_command(OP_REQ_DESCALING_REMAINING);
+  this->enqueue_command(OP_REQ_WATER_HARDNESS);
 }
 
 void SensowashSerial::reset_connection_() {
@@ -628,6 +631,13 @@ void SensowashSerial::dispatch_opcode_(uint8_t opcode, const std::vector<uint8_t
     case OP_RESP_DESCALING_REMAINING:
       this->parse_descaling_remaining_(payload);
       break;
+    case OP_RESP_WATER_HARDNESS:
+      if (!payload.empty() && this->water_hardness_select_ != nullptr) {
+        auto opt = this->water_hardness_select_->at(payload[0]);
+        if (opt.has_value())
+          this->water_hardness_select_->publish_state(*opt);
+      }
+      break;
     default:
       ESP_LOGD(TAG, "Unhandled response opcode 0x%02X", opcode);
       break;
@@ -670,14 +680,20 @@ void SensowashSerial::parse_func_config_(const std::vector<uint8_t> &p) {
   uint8_t b3 = p.size() > 3 ? p[3] : 0;
 
   // Bit layout verified against the decompiled app (FunctionConfiguration constructor + parse):
-  //  byte0: bit0=beep, bits2-3=night-light, bit6=auto-lid-open, bit7=auto-lid-close
-  //  byte1: bit0/1=flush/preflush (n/a here), bits2-3=comfort-wash (OnOffState; 1=on), bit4=auto-deo
+  //  byte0: bit0=beep, bits2-3=night-light, bits4-5=auto-deo-delay, bit6=auto-lid-open, bit7=auto-lid-close
+  //  byte1: bit0=auto-flush, bit1=auto-preflush, bits2-3=comfort-wash (OnOffState; 1=on), bit4=auto-deo,
+  //         bits5-6=proximity sensitivity (0=near 1=medium 2=far)
   //  byte2: bits4-5=seat-temp ; byte3: energy-saving schedule count
   bool beep = bits(b0, 0, 0);
   uint8_t night_light = bits(b0, 2, 3);  // 0=off 1=on 2=auto
+  uint8_t deo_delay = bits(b0, 4, 5);    // 0=off 1=delay1 2=delay2
   bool auto_open = bits(b0, 6, 6);
   bool auto_close = bits(b0, 7, 7);
+  bool auto_flush = bits(b1, 0, 0);
+  bool auto_preflush = bits(b1, 1, 1);
   bool comfort = bits(b1, 2, 3) == 1;
+  bool auto_deo = bits(b1, 4, 4);
+  uint8_t proximity = bits(b1, 5, 6);  // 0=near 1=medium 2=far
   uint8_t seat_temp = bits(b2, 4, 5);
 
   if (this->beep_switch_ != nullptr)
@@ -686,9 +702,26 @@ void SensowashSerial::parse_func_config_(const std::vector<uint8_t> &p) {
     this->auto_lid_open_switch_->publish_state(auto_open);
   if (this->auto_lid_close_switch_ != nullptr)
     this->auto_lid_close_switch_->publish_state(auto_close);
+  if (this->auto_flush_switch_ != nullptr)
+    this->auto_flush_switch_->publish_state(auto_flush);
+  if (this->auto_preflush_switch_ != nullptr)
+    this->auto_preflush_switch_->publish_state(auto_preflush);
+  if (this->auto_deodorization_switch_ != nullptr)
+    this->auto_deodorization_switch_->publish_state(auto_deo);
   this->comfort_wash_ = comfort;
   if (this->comfort_wash_switch_ != nullptr)
     this->comfort_wash_switch_->publish_state(comfort);
+
+  if (this->proximity_select_ != nullptr) {
+    auto opt = this->proximity_select_->at(proximity);
+    if (opt.has_value())
+      this->proximity_select_->publish_state(*opt);
+  }
+  if (this->deodorization_delay_select_ != nullptr) {
+    auto opt = this->deodorization_delay_select_->at(deo_delay);
+    if (opt.has_value())
+      this->deodorization_delay_select_->publish_state(*opt);
+  }
 
   this->seat_temp_index_ = seat_temp;
   if (this->seat_temperature_select_ != nullptr) {
@@ -717,9 +750,15 @@ void SensowashSerial::parse_toilet_state_(const std::vector<uint8_t> &p) {
   uint8_t b0 = p[0];
   bool occupied = bits(b0, 2, 2);
   bool drying = bits(b0, 4, 4);
+  // byte1 bit1 = deodorizing (verified against the decompiled app's ToiletState.isDeodorizing).
+  // The manual Odor Extraction button (0x0D) is fire-and-forget — the toilet runs a fixed-length
+  // cycle and stops on its own; this bit is the only way to see it's still running.
+  bool deodorizing = p.size() > 1 && bits(p[1], 1, 1);
 
   if (this->seat_occupied_bsensor_ != nullptr)
     this->seat_occupied_bsensor_->publish_state(occupied);
+  if (this->deodorizing_bsensor_ != nullptr)
+    this->deodorizing_bsensor_->publish_state(deodorizing);
 
   // Holiday mode auto-exits when the toilet is next used: a rising edge on seat occupancy clears it.
   if (occupied && !this->last_seat_occupied_ && this->holiday_active_) {

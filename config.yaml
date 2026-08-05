@@ -124,8 +124,12 @@ button:
       name: "Eco Flush"
     full_flush:
       name: "Full Flush"
+    odor_extraction:
+      name: "Odor Extraction"
     descaling:
       name: "⚠️ Start Descaling"
+    factory_reset:
+      name: "⚠️ Restore Factory Defaults"
   - platform: restart
     name: "Restart ESP Board"
     entity_category: config
@@ -172,6 +176,12 @@ switch:
       name: "Feedback Tones"
     energy_saving:
       name: "Energy Saving"
+    auto_flush:
+      name: "Auto Flush"
+    auto_preflush:
+      name: "Auto Pre-Flush"
+    auto_odor_extraction:
+      name: "Auto Odor Extraction"
     comfort_wash:
       name: "Comfort Wash"
     holiday_mode:
@@ -227,6 +237,12 @@ select:
       name: "Nozzle Position"
     wash_water_temperature:
       name: "Wash Water Temperature"
+    odor_extraction_delay:
+      name: "Odor Extraction Delay"
+    proximity_sensitivity:
+      name: "Proximity Sensitivity"
+    water_hardness:
+      name: "Water Hardness"
 
 sensor:
   - platform: sensowash_serial
@@ -324,6 +340,8 @@ binary_sensor:
     seat_occupied:
       name: "Seat Occupied"
       device_class: occupancy
+    deodorizing:
+      name: "Odor Extraction Running"
   # True while the ESP32 holds the BLE link to the toilet.
   - platform: template
     name: "Toilet Connected"

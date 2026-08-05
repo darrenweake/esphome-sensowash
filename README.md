@@ -43,11 +43,14 @@ straight from the checkout. Follow the step-by-step setup below.
 components/sensowash_serial/
 ├── __init__.py            # hub: schema, codegen, ble_client wiring, connect/disconnect triggers
 ├── sensowash_serial.{h,cpp}  # handshake state machine, frame build/parse, command queue, parsers
-├── button/                # lid toggle, nozzle clean, holiday mode, descaling (diagnostic), eco/full flush
-├── switch/                # auto lid open/close, feedback tones, energy saving
-├── select/                # night light, dryer, seat temperature
+├── button/                # lid toggle, nozzle clean, holiday mode, descaling (diagnostic), eco/full
+│                          # flush, odor extraction, factory reset (diagnostic)
+├── switch/                # auto lid open/close, feedback tones, energy saving, auto flush/pre-flush,
+│                          # auto odor extraction
+├── select/                # night light, dryer, seat temperature, odor extraction delay, proximity
+│                          # sensitivity, water hardness
 ├── sensor/                # descaling remaining (days)
-├── binary_sensor/         # seat occupied (occupancy)
+├── binary_sensor/         # seat occupied (occupancy), odor extraction running
 └── text_sensor/           # serial no., SW/HW version, descaling state, fault codes
 ```
 
@@ -166,14 +169,22 @@ like first-time pairing (see [Pair with the toilet](#4-pair-with-the-toilet) abo
 | button | Holiday Mode / Tank Drain (EN1717) | `0x62 [01]` / `0x62 [00]` |
 | button | Start Descaling | `0x63` |
 | button | Eco Flush / Full Flush | `0x0C` / `0x0B` |
-| switch | Auto Lid Open / Close | `0x43` / `0x44`, state from func config byte1 bit0/1 |
+| button | Odor Extraction | `0x0D`, one-shot — the toilet runs a fixed-length cycle and stops on its own (see note) |
+| button | Restore Factory Defaults | `0x5E`, wipes all toilet settings back to default (diagnostic; destructive) |
+| switch | Auto Lid Open / Close | `0x43` / `0x44`, state from func config byte0 bit6/7 |
 | switch | Feedback Tones | `0x40`, state from func config byte0 bit0 |
 | switch | Energy Saving | `0x47`, optimistic tracking (see note) |
+| switch | Auto Flush / Auto Pre-Flush | `0x45` / `0x46`, state from func config byte1 bit0/1 |
+| switch | Auto Odor Extraction | `0x42`, state from func config byte1 bit4 |
 | select | Night Light (Off/On/Auto) | `0x41 [0/1/2]` |
 | select | Dryer (Off/Low/Warm/Hot) | Off→`0x01`, else `0x04 [1/2/3]` |
 | select | Seat Temperature (Off/Low/Warm/Hot) | `0x25 [0-3]` |
+| select | Odor Extraction Delay (Off/Delay 1/Delay 2) | `0x48 [0-2]`, state from func config byte0 bits4-5 |
+| select | Proximity Sensitivity (Near/Medium/Far) | `0x49 [0-2]`, state from func config byte1 bits5-6 |
+| select | Water Hardness (Low/Medium/Hard) | `0x67 [0-2]` write; readback via `0x68` request → `0x67` response (same opcode) |
 | sensor | Descaling Remaining (d) | `0x66` response (2-byte BE) |
 | binary_sensor | Seat Occupied (occupancy) | toilet state `0x53` byte0 bit2 |
+| binary_sensor | Odor Extraction Running | toilet state `0x53` byte1 bit1 (the only "still running" signal — see note) |
 | text_sensor | Serial / SW ver / HW ver | `0x59` / `0x57` / `0x5B` |
 | text_sensor | Descaling State / Fault Codes | `0x65` / `0x55` |
 
@@ -186,9 +197,20 @@ like first-time pairing (see [Pair with the toilet](#4-pair-with-the-toilet) abo
 - **Hardware Version** is not always answered by this toilet's firmware; the entity stays unknown
   if no response arrives.
 - All command writes are write-without-response, paced ~130 ms apart through an outbound queue.
+- **Odor Extraction** (manual button) is fire-and-forget: there's no "off" write for it anywhere in
+  the official app either — the toilet just runs a fixed-length cycle and stops on its own. The only
+  way to interrupt it early is the same generic **Stop Wash** button (`0x01`) already used for
+  washing/drying; there's no dedicated "stop deodorizing" opcode. The Odor Extraction Running binary
+  sensor reflects the live `0x53` status bit so you can see when the cycle has finished.
+- **Restore Factory Defaults** wipes *all* toilet settings (lid automation, night light, energy
+  saving schedule, water hardness, etc.) back to the toilet's own defaults and is not reversible from
+  the app or this integration — it's marked diagnostic and named with a warning for that reason.
+- **Water Hardness** and **Proximity Sensitivity** are install-time settings (used for the descaling
+  interval calculation and the auto-lid/auto-wash trigger distance respectively) — you'd typically
+  set these once and rarely touch them again.
 
 ## Protocol summary
 
 Frame: `[0x55][0x05][len][opcode][payload...][checksum]`, `len = payload+3`,
 `checksum = (len + opcode + Σpayload) & 0xFF`. Golden values: stop `55 05 03 01 04`,
-eco flush `55 05 03 0C 0F`, full flush `55 05 03 0B 0E`.
+eco flush `55 05 03 0C 0F`, full flush `55 05 03 0B 0E`, odor extraction `55 05 03 0D 10`.

@@ -58,6 +58,12 @@ button:
       name: "Lady Wash"
     wash_stop:
       name: "Stop Wash"
+    eco_flush:
+      name: "Eco Flush"
+    full_flush:
+      name: "Full Flush"
+    odor_extraction:
+      name: "Odor Extraction"
 
 select:
   - platform: sensowash_serial

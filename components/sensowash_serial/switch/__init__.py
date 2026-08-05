@@ -15,6 +15,9 @@ SWITCHES = {
     "auto_lid_close": (0x44, False, "set_auto_lid_close_switch"),
     "beep": (0x40, False, "set_beep_switch"),
     "energy_saving": (0x47, True, "set_energy_saving_switch"),
+    "auto_flush": (0x45, False, "set_auto_flush_switch"),
+    "auto_preflush": (0x46, False, "set_auto_preflush_switch"),
+    "auto_odor_extraction": (0x42, False, "set_auto_deodorization_switch"),
 }
 
 CONF_COMFORT_WASH = "comfort_wash"
