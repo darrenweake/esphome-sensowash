@@ -34,6 +34,20 @@ enum class HandshakeState : uint8_t {
   READY,        // handshake complete, normal command/response traffic flowing
 };
 
+// Who triggered an outbound command, surfaced in the "Transmit:" log line.
+//   HA     = arrived via the native API (Home Assistant)
+//   WEB    = arrived via the web dashboard (tagged REST /cmd endpoint)
+//   SYSTEM = firmware-initiated (periodic polls, time reply, connect burst); the specific
+//            mechanism is carried in TxItem::note.
+enum class CmdSource : uint8_t { HA, WEB, SYSTEM };
+
+// One queued outbound frame plus the context needed to describe it when it's logged.
+struct TxItem {
+  std::vector<uint8_t> frame;
+  CmdSource source;
+  const char *note;  // for SYSTEM: the trigger mechanism (e.g. "30s seat poll"); else nullptr
+};
+
 class SensowashSerial : public ble_client::BLEClientNode, public Component {
  public:
   void setup() override;
@@ -54,8 +68,14 @@ class SensowashSerial : public ble_client::BLEClientNode, public Component {
   void forget_key();
 
   // ---- command API used by entity classes ----
-  // Builds a framed command and pushes it onto the paced outbound queue.
+  // Builds a framed command and pushes it onto the paced outbound queue, stamped with the
+  // current command source (HA by default; WEB while a dashboard /cmd request is in progress).
   void enqueue_command(uint8_t opcode, const std::vector<uint8_t> &payload = {});
+
+  // Set the source attributed to entity-initiated commands. The web dashboard wraps each /cmd
+  // dispatch with set_command_source(WEB)/set_command_source(HA) so its commands log as "Web UI";
+  // everything else (native API) stays HA. Has no effect on SYSTEM (auto) traffic.
+  void set_command_source(CmdSource s) { this->active_source_ = s; }
   // Dryer: index 0 = Off (stop, 0x01), 1/2/3 = Low/Warm/Hot (0x04 [temp]).
   void set_dryer_mode(uint8_t index);
   // Energy saving: packs the current seat-temperature nibble and tracks state optimistically.
@@ -71,6 +91,15 @@ class SensowashSerial : public ble_client::BLEClientNode, public Component {
   // Holiday mode: ON sends the tank-drain command and records the state optimistically (the toilet
   // never reports it back); auto-cleared on the next seat use. OFF just clears the local state.
   void set_holiday_mode(bool state);
+
+  // Descaling countdown: a ~40-minute visual timer for the dashboard. Armed when the Start
+  // Descaling command is actually sent (web UI or HA) or the toilet reports "Descaling running";
+  // cleared when it reports "Descaling complete"/"Not required". The toilet reports no true
+  // remaining time, so this is a fixed-duration estimate that the dashboard renders live.
+  bool descale_active() const { return this->descale_active_; }
+  uint32_t descale_remaining_s() const;  // 0 when inactive or the estimate has elapsed
+  uint32_t descale_total_s() const;      // the fixed estimate length (denominator for a progress bar)
+  void arm_descale_timer_();             // start/refresh the countdown (idempotent while active)
 
   // ---- entity registration (set from codegen) ----
   void set_seat_occupied_binary_sensor(binary_sensor::BinarySensor *s) { this->seat_occupied_bsensor_ = s; }
@@ -116,6 +145,16 @@ class SensowashSerial : public ble_client::BLEClientNode, public Component {
   std::vector<uint8_t> build_frame_(uint8_t opcode, const std::vector<uint8_t> &payload);
   bool parse_frame_(const uint8_t *data, uint16_t len, uint8_t &opcode, std::vector<uint8_t> &payload);
 
+  // Queue a firmware-initiated (SYSTEM) command, recording the trigger mechanism for the log line.
+  void enqueue_system_(uint8_t opcode, const std::vector<uint8_t> &payload, const char *note);
+
+  // ---- plain-English log helpers ----
+  // Decode an outbound/inbound frame to a human description (option names where applicable).
+  static std::string describe_tx_(uint8_t opcode, const std::vector<uint8_t> &payload);
+  static std::string describe_rx_(uint8_t opcode, const std::vector<uint8_t> &payload);
+  // "HA" / "Web UI" / "System" (with the trigger appended for SYSTEM).
+  static std::string source_label_(CmdSource source, const char *note);
+
   // ---- response handling ----
   void handle_notify_(const uint8_t *data, uint16_t len);
   void dispatch_opcode_(uint8_t opcode, const std::vector<uint8_t> &payload);
@@ -150,9 +189,13 @@ class SensowashSerial : public ble_client::BLEClientNode, public Component {
   ESPPreferenceObject wash_pref_;
 
   // ---- outbound command pacing ----
-  std::vector<std::vector<uint8_t>> tx_queue_;
+  std::vector<TxItem> tx_queue_;
   uint32_t last_tx_ms_{0};
   static const uint32_t TX_INTERVAL_MS = 130;
+
+  // Source attributed to entity-initiated commands. Defaults to HA (native API); the web dashboard
+  // flips it to WEB for the duration of a /cmd dispatch. SYSTEM commands bypass this entirely.
+  CmdSource active_source_{CmdSource::HA};
 
   // ---- inbound reassembly ----
   // MTU=23 splits frames >20 bytes across multiple notifications; buffer and extract
@@ -219,6 +262,8 @@ class SensowashSerial : public ble_client::BLEClientNode, public Component {
   uint32_t led_flash_until_ms_{0};  // brief blink-off window after each TX (transmitting indicator)
   bool fault_active_{false};        // toilet has reported error codes
   bool descale_needed_{false};      // toilet reports "Descaling required" -> amber LED
+  bool descale_active_{false};      // dashboard descaling countdown running
+  uint32_t descale_end_ms_{0};      // millis() when the ~40-min descaling estimate ends
   bool led_on_{false};              // last applied LED on/off (so we only re-write on change)
   uint8_t led_r_{0}, led_g_{0}, led_b_{0};
   float led_bright_{1.0f};           // last applied LED brightness (0..1)
@@ -228,6 +273,10 @@ class SensowashSerial : public ble_client::BLEClientNode, public Component {
   std::vector<Trigger<> *> on_connect_triggers_;
   std::vector<Trigger<> *> on_disconnect_triggers_;
 };
+
+// Single-instance pointer, set in setup(). Lets the web_dashboard component tag dashboard-originated
+// commands as WEB without a hard config dependency. There is only ever one toilet/hub.
+extern SensowashSerial *global_sensowash;  // NOLINT(cppcoreguidelines-avoid-non-const-global-variables)
 
 }  // namespace sensowash_serial
 }  // namespace esphome

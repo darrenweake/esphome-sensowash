@@ -1,4 +1,4 @@
-# Minimal example — control a Duravit SensoWash over BLE from an ESP32-S3.
+# Minimal example — control a SensoWash over BLE from an ESP32-S3.
 #
 # This pulls the component straight from GitHub, so you can copy this file into your own
 # ESPHome setup as-is. Copy secrets.yaml.example -> secrets.yaml and fill in your values first.
@@ -30,7 +30,7 @@ ota:
 
 # Pull the component from GitHub. Pin to a release tag for reproducible builds.
 external_components:
-  - source: github://darrenweake/esphome-sensowash@v1.0
+  - source: github://darrenweake/esphome-sensowash@v1.1
     components: [sensowash_serial]
     refresh: never
 

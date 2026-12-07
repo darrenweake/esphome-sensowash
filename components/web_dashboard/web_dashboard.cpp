@@ -1,6 +1,24 @@
 #include "web_dashboard.h"
 #ifdef USE_ESP32
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+#include <memory>
+#include <new>
+#include <esp_flash.h>
+#include <esp_heap_caps.h>
+#include <esp_ota_ops.h>
+#include <esp_partition.h>
+#include <esp_app_format.h>
+#include <nvs.h>
 #include "esphome/core/log.h"
+#include "esphome/core/application.h"
+#include "esphome/components/logger/logger.h"  // global_logger->add_log_callback
+#include "esphome/components/switch/switch.h"
+#include "esphome/components/select/select.h"
+#include "esphome/components/button/button.h"
+#include "esphome/components/sensowash_serial/sensowash_serial.h"  // global_sensowash + CmdSource
 #include "dashboard_fonts.h"  // FONTS_CSS: sans font woff2, base64-inlined
 #include "dashboard_bg.h"     // BG_LAND / BG_PORT: background image (landscape + portrait)
 
@@ -8,6 +26,97 @@ namespace esphome {
 namespace web_dashboard {
 
 static const char *const TAG = "web_dashboard";
+
+WebDashboard *global_web_dashboard = nullptr;  // NOLINT(cppcoreguidelines-avoid-non-const-global-variables)
+
+// Running-app image size the LIGHT way: read the image header + each segment's 8-byte
+// header only — never the segment data, never a hash — and sum the sizes. This is the esp-idf
+// equivalent of Arduino's ESP.getSketchSize(); only ~tens of bytes are read. Called ONCE at
+// setup() and cached (see WebDashboard::app_used_). We deliberately DO NOT use
+// esp_image_get_metadata() — it reads/hashes the whole ~1.5 MB image and was implicated in the
+// earlier boot brownout on this board.
+static uint32_t running_app_image_size_() {
+  const esp_partition_t *run = esp_ota_get_running_partition();
+  if (run == nullptr)
+    return 0;
+  esp_image_header_t ih;
+  if (esp_partition_read(run, 0, &ih, sizeof(ih)) != ESP_OK || ih.magic != ESP_IMAGE_HEADER_MAGIC)
+    return 0;
+  uint32_t off = sizeof(esp_image_header_t);
+  for (uint32_t i = 0; i < ih.segment_count && i < 16; i++) {
+    esp_image_segment_header_t sh;
+    if (esp_partition_read(run, off, &sh, sizeof(sh)) != ESP_OK)
+      return 0;
+    off += sizeof(esp_image_segment_header_t) + sh.data_len;  // skip the segment data, don't read it
+  }
+  off += 1;                 // 1-byte checksum
+  off = (off + 15) & ~15u;  // padded up to a 16-byte boundary
+  if (ih.hash_appended)
+    off += 32;              // appended SHA-256
+  return off;
+}
+
+// RAM / flash-partition snapshot for the System Resources card.
+// Self-contained free function — no per-line/continuous work. NVS "used" comes from nvs_get_stats
+// (cheap). The "Flash (app slot)" figures (app_used/app_slot) are read from the cache computed once
+// at setup() (running_app_image_size_) — NO per-request flash read here. Runs only when /resources
+// is polled.
+static std::string build_resources_json_() {
+  std::string j;
+  char b[32];
+  auto kv = [&](const char *k, uint32_t v) {
+    j += '"';
+    j += k;
+    j += "\":";
+    snprintf(b, sizeof(b), "%u", (unsigned) v);
+    j += b;
+    j += ',';
+  };
+  j = "{";
+  kv("ram_free", (uint32_t) heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+  kv("ram_total", (uint32_t) heap_caps_get_total_size(MALLOC_CAP_INTERNAL));
+  kv("psram_free", (uint32_t) heap_caps_get_free_size(MALLOC_CAP_SPIRAM));    // 0 while PSRAM off
+  kv("psram_total", (uint32_t) heap_caps_get_total_size(MALLOC_CAP_SPIRAM));  // 0 while PSRAM off
+  uint32_t flash_size = 0;
+  esp_flash_get_size(nullptr, &flash_size);
+  kv("flash_total", flash_size);
+  if (global_web_dashboard != nullptr && global_web_dashboard->app_slot() > 0) {
+    kv("app_used", global_web_dashboard->app_used());  // cached at setup — no flash read here
+    kv("app_slot", global_web_dashboard->app_slot());
+  }
+  const esp_partition_t *run = esp_ota_get_running_partition();
+  j += "\"run\":\"";
+  if (run != nullptr)
+    j += run->label;
+  j += "\",\"parts\":[";
+  bool first = true;
+  for (esp_partition_iterator_t it = esp_partition_find(ESP_PARTITION_TYPE_ANY, ESP_PARTITION_SUBTYPE_ANY, nullptr);
+       it != nullptr; it = esp_partition_next(it)) {
+    const esp_partition_t *p = esp_partition_get(it);
+    if (!first)
+      j += ',';
+    first = false;
+    j += "{\"label\":\"";
+    j += p->label;
+    j += "\",\"size\":";
+    snprintf(b, sizeof(b), "%u", (unsigned) p->size);
+    j += b;
+    long used = -1;
+    if (strcmp(p->label, "nvs") == 0) {  // the store that actually fills up; cheap to query
+      nvs_stats_t st;
+      if (nvs_get_stats(p->label, &st) == ESP_OK && st.total_entries > 0)
+        used = (long) ((uint64_t) st.used_entries * (uint64_t) p->size / st.total_entries);
+    }
+    if (used >= 0) {
+      j += ",\"used\":";
+      snprintf(b, sizeof(b), "%ld", used);
+      j += b;
+    }
+    j += '}';
+  }
+  j += "]}";
+  return j;
+}
 
 // Tablet-styled single-page dashboard. Pure HTML/CSS/JS, no external assets.
 // Talks to the ESPHome web_server REST API (POST /switch|button|select/...) and
@@ -23,6 +132,7 @@ static const char DASHBOARD_HTML[] = R"DASH(<!DOCTYPE html>
 <link rel="stylesheet" href="/fonts.css">
 <link rel="icon" type="image/png" href="data:image/png;base64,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">
 <style>
+  /* Palette: deep blue #034884 + near-white #fcfdff. */
   :root{
     --bg1:#034884; --bg2:#02284c; --card:rgba(4,46,86,.66);
     --card-br:rgba(255,255,255,.16); --txt:#fcfdff; --muted:#bcd0e6;
@@ -30,15 +140,19 @@ static const char DASHBOARD_HTML[] = R"DASH(<!DOCTYPE html>
     --red:#e0584e; --green:#79e387; --blue:#3a93e6;
   }
   *{box-sizing:border-box}
-  /* Every button shares the brand font + base sizing (Material-style, consistent across the UI). */
+  /* Every button shares the page font + base sizing (Material-style, consistent across the UI). */
   button{font-family:inherit;font-size:14px;letter-spacing:.2px}
   body{margin:0;font-family:'sans',-apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;
-    color:var(--txt);
-    background:linear-gradient(160deg,rgba(2,32,60,.5),rgba(1,12,28,.72)),url(/bg.jpg) center/cover fixed;
+    color:var(--txt);background:var(--bg2);
     min-height:100vh;padding:0 0 64px}
+  /* Paint the background photo on a position:fixed layer behind everything so it stays STATIC while the
+     page scrolls. `background-attachment:fixed` is ignored by mobile browsers (esp. Android Chrome),
+     which made the photo drift with the content; a fixed pseudo-element pins it reliably on mobile too. */
+  body::before{content:"";position:fixed;inset:0;z-index:-1;pointer-events:none;
+    background:linear-gradient(160deg,rgba(2,32,60,.5),rgba(1,12,28,.72)),url(/bg.jpg) center/cover}
   /* Mobile/portrait gets the portrait-cropped background; desktop keeps the landscape one. */
   @media (orientation:portrait){
-    body{background:linear-gradient(160deg,rgba(2,32,60,.5),rgba(1,12,28,.72)),url(/bgp.jpg) center/cover fixed}
+    body::before{background:linear-gradient(160deg,rgba(2,32,60,.5),rgba(1,12,28,.72)),url(/bgp.jpg) center/cover}
   }
   header{display:flex;align-items:baseline;justify-content:space-between;gap:12px;
     flex-wrap:wrap;padding:16px 20px 10px;border-bottom:1px solid var(--card-br)}
@@ -53,6 +167,51 @@ static const char DASHBOARD_HTML[] = R"DASH(<!DOCTYPE html>
   #pairbanner.show{display:block}
   #pairbanner.ok{background:rgba(121,227,135,.25);border-color:var(--green)}
   #devinfo{font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums}
+  /* Descaling countdown banner (shown only while a descale is running); matches card width */
+  #descalebar{display:none;max-width:1060px;margin:14px auto 0;padding:14px 18px;border-radius:14px;
+    background:rgba(58,147,230,.16);border:1px solid var(--blue);
+    backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px)}
+  #descalebar.show{display:block}
+  #descalebar.done{background:rgba(121,227,135,.2);border-color:var(--green)}
+  .dchd{display:flex;align-items:baseline;justify-content:space-between;gap:12px;flex-wrap:wrap}
+  .dctitle{font-size:15px;font-weight:600}
+  .dctime{font-size:22px;font-weight:700;font-variant-numeric:tabular-nums;letter-spacing:.5px}
+  #descalebar.done .dctime{font-size:15px;font-weight:600;letter-spacing:0}
+  .dctrack{height:10px;border-radius:6px;background:var(--glass);border:1px solid var(--glass-br);
+    overflow:hidden;margin:10px 0 6px}
+  .dctrack i{display:block;height:100%;width:0;background:linear-gradient(90deg,var(--blue),#5fd0ff);
+    transition:width 1s linear}
+  #descalebar.done .dctrack i{background:var(--green)}
+  .dcnote{font-size:12px;color:var(--muted)}
+  /* System Resources card: meters + flash partition map */
+  #sysgrid{padding-top:0}
+  .mtr{margin:11px 0}
+  .mtrhd{display:flex;justify-content:space-between;align-items:baseline;margin-bottom:5px}
+  .mtrhd .lbl{font-size:14px}
+  .mtrhd .val{color:var(--muted);font-size:13px;font-variant-numeric:tabular-nums}
+  .bar{height:9px;border-radius:6px;background:var(--glass);border:1px solid var(--glass-br);overflow:hidden}
+  .bar i{display:block;height:100%;width:0;background:var(--green);transition:width .4s ease}
+  .bar i.warn{background:#ffb454}
+  .bar i.crit{background:var(--red)}
+  .parthd{margin:16px 0 4px;font-size:12px;text-transform:uppercase;letter-spacing:1px;
+    color:var(--muted);font-weight:600}
+  .prow{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:7px 0;
+    font-size:13px;border-top:1px solid var(--card-br);font-variant-numeric:tabular-nums}
+  .prow:first-child{border-top:none}
+  .prow .ps{color:var(--muted)}
+  .prow.run .pn::after{content:"running";margin-left:9px;font-size:10px;padding:2px 7px;border-radius:10px;
+    background:var(--green);color:#04243f;font-weight:700;letter-spacing:.4px;text-transform:uppercase}
+  /* Device Log filter tools */
+  .logtools{display:flex;align-items:center;gap:10px;margin:0 0 8px;flex-wrap:wrap}
+  .ltin{background:var(--glass);border:1px solid var(--glass-br);color:var(--txt);border-radius:9px;
+    padding:8px 10px;font-size:13px;font-family:inherit}
+  .ltin option{background:var(--bg2);color:var(--txt)}
+  .lsearch{flex:1;min-width:150px}
+  .ltbtn{background:var(--glass);border:1px solid var(--glass-br);color:var(--txt);border-radius:9px;
+    padding:8px 14px;font-size:13px;cursor:pointer;font-weight:600}
+  .ltbtn:active{transform:scale(.98)}
+  .ltlbl{display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--muted)}
+  .lcount{font-size:11px;color:var(--muted);text-transform:none;letter-spacing:0;font-weight:400;margin-left:8px}
   .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));
     gap:14px;padding:16px 20px;max-width:1100px;margin:0 auto}
   .card{background:var(--card);border:1px solid var(--card-br);border-radius:16px;
@@ -109,6 +268,21 @@ static const char DASHBOARD_HTML[] = R"DASH(<!DOCTYPE html>
   .logbtns button{background:var(--glass);border:1px solid var(--glass-br);color:var(--txt);
     border-radius:9px;padding:8px 16px;font-size:14px;cursor:pointer;margin-left:8px;font-weight:600}
   .logbtns button:active{transform:scale(.98)}
+  .logbtns button:disabled{opacity:.4;cursor:default}
+  .logbtns button.hist{background:var(--blue);border-color:var(--blue);color:#fff}
+  /* Mobile: tidy the Device Log controls into an even, touch-friendly grid (no wrap jumble),
+     bigger tap targets, and full-width equal header buttons. Desktop layout is untouched. */
+  @media (max-width:600px){
+    #logbar{flex-wrap:wrap;row-gap:8px}
+    .logbtns{display:flex;width:100%;gap:8px}
+    .logbtns button{flex:1;margin-left:0;padding:12px 8px;font-size:14px}
+    .logtools{gap:8px}
+    .logtools>*{flex:1 1 calc(50% - 4px);min-width:0}   /* even two-up grid */
+    .logtools .lsearch{flex-basis:100%}                  /* search on its own full-width row */
+    .logtools .ltin,.logtools .ltbtn{padding:12px 10px;font-size:14px}
+    .logtools .ltlbl{gap:8px}
+    .logtools .ltlbl .ltin{flex:1;min-width:0}           /* From/To time inputs fill their cell */
+  }
   #log{background:rgba(3,22,42,.5);backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);
     border:1px solid var(--card-br);border-radius:10px;height:200px;
     overflow-y:auto;padding:8px 10px;font-family:ui-monospace,Consolas,Menlo,monospace;font-size:12px;
@@ -174,16 +348,41 @@ static const char DASHBOARD_HTML[] = R"DASH(<!DOCTYPE html>
 <body>
 <header>
   <div class="titlewrap">
-    <h1>Duravit <b>SensoWash</b> Bridge</h1>
+    <h1><b>SensoWash</b> Bridge</h1>
     <div id="clock">—</div>
   </div>
 </header>
 <div id="pairbanner"></div>
+<div id="descalebar">
+  <div class="dchd"><span class="dctitle" id="dc-title">Descaling in progress</span><span class="dctime" id="dc-time">--:--</span></div>
+  <div class="dctrack"><i id="dc-bar"></i></div>
+  <div class="dcnote" id="dc-note">Estimated time remaining</div>
+</div>
 <div class="grid" id="grid"></div>
 
+<div class="grid" id="sysgrid">
+  <div class="card" id="sysres">
+    <h2>System Resources</h2>
+    <div class="mtr"><div class="mtrhd"><span class="lbl">RAM (internal)</span><span class="val" id="r-ram">&mdash;</span></div><div class="bar"><i id="r-rambar"></i></div></div>
+    <div class="mtr"><div class="mtrhd"><span class="lbl">PSRAM</span><span class="val" id="r-ps">&mdash;</span></div><div class="bar"><i id="r-psbar"></i></div></div>
+    <div class="mtr"><div class="mtrhd"><span class="lbl">Flash (app slot)</span><span class="val" id="r-fl">&mdash;</span></div><div class="bar"><i id="r-flbar"></i></div></div>
+    <div class="parthd" id="r-parthd">Flash partitions</div>
+    <div id="r-parts"></div>
+  </div>
+</div>
+
 <div id="logwrap">
-  <div id="logbar"><span>Log</span>
-    <span class="logbtns"><button id="log-clear">Clear</button><button id="log-toggle">Hide</button></span>
+  <div id="logbar"><span>Device Log <span id="logcount" class="lcount"></span></span>
+    <span class="logbtns"><button id="logolder">Load older</button><button id="loglatest" class="hist" hidden>Jump to latest</button><button id="log-toggle">Hide</button></span>
+  </div>
+  <div class="logtools">
+    <input class="ltin lsearch" id="logq" type="text" placeholder="Search text&hellip;" autocomplete="off">
+    <select class="ltin" id="loglvl"><option value="7">All levels</option><option value="4">Info &amp; up</option><option value="2">Warnings &amp; errors</option></select>
+    <select class="ltin" id="logsrc"><option value="">All sources</option><option>HA</option><option>Web UI</option><option>System</option><option>Toilet</option></select>
+    <label class="ltlbl">From <input class="ltin" id="logfrom" type="time"></label>
+    <label class="ltlbl">To <input class="ltin" id="logto" type="time"></label>
+    <button class="ltbtn" id="logclear">Clear filters</button>
+    <label class="ltlbl"><input type="checkbox" id="logauto" checked> auto-refresh</label>
   </div>
   <div id="log"></div>
 </div>
@@ -319,8 +518,14 @@ var idIndex = {};    // "domain-oid" -> name
 function reg(name){ if(!REG[name]) REG[name]={}; return REG[name]; }
 
 function post(path){ fetch(path,{method:"POST"}).catch(function(){}); }
-// Entity-name REST URLs (the object-id form is deprecated; removed in ESPHome 2026.7.0).
-function url(domain,name,tail){ return "/"+domain+"/"+encodeURIComponent(name)+tail; }
+// All controls go through the bridge's tagged /cmd endpoint (instead of the raw web_server REST
+// URLs) so each command is logged as coming from the "Web UI". domain=switch|select|button,
+// action=toggle|turn_on|turn_off|set|press, option (selects only) = chosen value.
+function cmd(domain,name,action,option){
+  var p="/cmd?d="+domain+"&n="+encodeURIComponent(name)+"&a="+action;
+  if(option!=null) p+="&o="+encodeURIComponent(option);
+  post(p);
+}
 
 // ---- modal ----
 var modal=document.getElementById("modal");
@@ -356,7 +561,7 @@ var bleConnHooks = [];
 function buildSwitch(item){
   var row=el("div","row"+(item.spaced?" spaced":"")); row.appendChild(rowLabel(item,"lbl",item.label||item.name));
   var tg=el("div","toggle"); row.appendChild(tg);
-  tg.onclick=function(){ if(!row.classList.contains("disabled")) post(url("switch",item.name,"/toggle")); };
+  tg.onclick=function(){ if(!row.classList.contains("disabled")) cmd("switch",item.name,"toggle"); };
   reg(item.name).update=function(d){ tg.classList.toggle("on",(d.value===true)||(d.state==="ON")); };
   if(item.greyWhenDisc) bleConnHooks.push(function(c){ row.classList.toggle("disabled",!c); });
   return row;
@@ -368,7 +573,7 @@ function buildBleConn(){
   var lbl=el("span",null,"Connect Bluetooth"); lead.appendChild(lbl); b.appendChild(lead);
   var connected=false;
   b.onclick=function(){ if(!connected){ connectingShow=true; connectShownAt=Date.now(); }
-    post(url("button", connected?"Disconnect Bluetooth":"Reconnect Bluetooth","/press")); };
+    cmd("button", connected?"Disconnect Bluetooth":"Reconnect Bluetooth","press"); };
   bleConnHooks.push(function(c){ connected=c; lbl.textContent=c?"Disconnect Bluetooth":"Connect Bluetooth";
     b.classList.toggle("discon",c); });
   return b;
@@ -382,7 +587,7 @@ function buildSelect(item){
   var opts=FALLBACK_OPTS[item.name]||[]; var btns={};
   opts.forEach(function(opt){
     var b=el("button",null,opt);
-    b.onclick=function(){ post(url("select",item.name,"/set?option="+encodeURIComponent(opt))); };
+    b.onclick=function(){ cmd("select",item.name,"set",opt); };
     btns[opt]=b; wrap.appendChild(b);
   });
   reg(item.name).update=function(d){
@@ -400,7 +605,7 @@ function buildButton(item){
   b.appendChild(lead);
   if(item.label!=="") b.appendChild(el("span","go",item.label||"Go"));  // label:"" => no right-side pill
   b.onclick=function(){
-    var fire=function(){ post(url("button",item.name,"/press")); };
+    var fire=function(){ cmd("button",item.name,"press"); };
     if(item.confirm) ask(item.display||item.name,item.confirm,item.danger,fire); else fire();
   };
   return b;
@@ -418,8 +623,8 @@ function buildHolidayBtn(item){
   var pill=el("span","go",item.label||"Start"); b.appendChild(pill);
   var active=false;
   b.onclick=function(){
-    if(active){ post(url("switch",item.name,"/turn_off")); return; }
-    var fire=function(){ post(url("switch",item.name,"/turn_on")); };
+    if(active){ cmd("switch",item.name,"turn_off"); return; }
+    var fire=function(){ cmd("switch",item.name,"turn_on"); };
     if(item.confirm) ask(item.display||item.name,item.confirm,false,fire); else fire();
   };
   reg(item.name).update=function(d){
@@ -463,7 +668,7 @@ function buildCmd(item){
   var b=el("button","act");
   b.appendChild(el("span",null,item.label));
   b.appendChild(el("span","go","Go"));
-  b.onclick=function(){ post(url("switch",item.sw,"/"+item.act)); };
+  b.onclick=function(){ cmd("switch",item.sw,item.act); };
   return b;
 }
 
@@ -570,26 +775,95 @@ setInterval(function(){
   else { connectingShow=false; ct.textContent="Bluetooth link —"; }
 },1000);
 
-// ---- Log panel ----
-var logEl=document.getElementById("log"), LOGCAP=250;
-function logLine(txt){
-  if(!txt) return;
-  txt=txt.replace(/\x1b\[[0-9;]*m/g,"");                       // strip ANSI colour codes
-  var cls="l";
-  if(/\bTX\b/.test(txt)) cls="tx"; else if(/\bRX\b/.test(txt)) cls="rx";
-  else if(/\[W\]/.test(txt)||/WARN/.test(txt)) cls="w";
-  else if(/\[E\]/.test(txt)||/ERROR/.test(txt)) cls="e";
-  var atBottom=(logEl.scrollHeight-logEl.scrollTop-logEl.clientHeight)<30;
-  var line=document.createElement("div"); line.className=cls; line.textContent=txt;
-  logEl.appendChild(line);
-  while(logEl.childNodes.length>LOGCAP) logEl.removeChild(logEl.firstChild);
-  if(atBottom) logEl.scrollTop=logEl.scrollHeight;
+// ---- Device Log (/syslog): deep PSRAM history, server-side search over all 10k lines, paged ----
+// The server applies text/source/level filters across the FULL history and returns only a small
+// page (<=60 lines) oldest-first, each tagged with its sequence number. The live tail auto-refreshes
+// the newest page; "Load older" pages backwards and pauses the live replace until "Jump to latest".
+var logEl=document.getElementById("log");
+var LOGLINES=[];                        // loaded window: [{l,m,seq}]
+var LVLCLS={1:"e",2:"w",3:"",4:"",5:"l",6:"l",7:"l"};
+var logMeta={first:0,next:0,count:0};   // ring bounds from the last fetch
+var logMore=false;                      // older matching lines exist beyond the loaded window
+var logViewingHistory=false;            // true after "Load older": pauses the live replace
+var logQTimer=null;
+function logEsc(s){return (s||"").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");}
+function logSrc(m){   // origin the firmware stamps on each command line (client-side colouring only)
+  if(/\[Web UI\]/.test(m)) return "Web UI";
+  if(/\[HA\]/.test(m)) return "HA";
+  if(/\[System/.test(m)) return "System";
+  if(/\[Toilet\]/.test(m)) return "Toilet";
+  return "";
 }
-document.getElementById("log-clear").onclick=function(){logEl.textContent="";};
+function logTime(m){var x=m.match(/^(\d\d:\d\d:\d\d)/);return x?x[1]:null;}
+function logParams(){   // server-side filters: full-history search by text / source / level
+  var q=(document.getElementById("logq").value||"").trim(),
+      lvl=document.getElementById("loglvl").value||"7",
+      src=document.getElementById("logsrc").value||"";
+  var p="lvl="+encodeURIComponent(lvl);
+  if(q) p+="&q="+encodeURIComponent(q);
+  if(src) p+="&src="+encodeURIComponent(src);
+  return p;
+}
+function renderLog(){
+  // q/src/lvl were already applied server-side over the whole history; here we only apply the
+  // optional from/to time window to the loaded window, then colourise.
+  var from=document.getElementById("logfrom").value,to=document.getElementById("logto").value;
+  var atBottom=(logEl.scrollHeight-logEl.scrollTop-logEl.clientHeight)<40,html="",n=0;
+  for(var i=0;i<LOGLINES.length;i++){var e=LOGLINES[i],m=e.m,ts=logTime(m);
+    if(from&&ts&&ts<from+":00") continue;
+    if(to&&ts&&ts>to+":59") continue;
+    var cls=LVLCLS[e.l]||"";
+    if(!cls){ if(/Transmit/.test(m))cls="tx"; else if(/Receive/.test(m))cls="rx"; else cls="l"; }
+    html+="<div class=\""+cls+"\">"+logEsc(m)+"</div>"; n++;
+  }
+  logEl.innerHTML=html||"<div class=\"l\">(no matching lines)</div>";
+  document.getElementById("logcount").textContent=n+" shown \u00b7 "+logMeta.count+" in history"+(logViewingHistory?" \u00b7 paused":"");
+  document.getElementById("loglatest").hidden=!logViewingHistory;
+  document.getElementById("logolder").disabled=!logMore;
+  if(atBottom&&!logViewingHistory) logEl.scrollTop=logEl.scrollHeight;
+}
+function logMap(j){var a=j.lines||[],o=[];for(var i=0;i<a.length;i++)o.push({l:a[i].l,m:a[i].m,seq:a[i].s});return o;}
+function loadLatest(){
+  fetch("/syslog?n=60&"+logParams(),{cache:"no-store"}).then(function(r){return r.json();})
+    .then(function(j){ if(!j)return; logMeta={first:j.first,next:j.next,count:j.count}; logMore=!!j.more;
+      logViewingHistory=false; LOGLINES=logMap(j); renderLog(); }).catch(function(){});
+}
+function loadOlder(){
+  if(!LOGLINES.length){loadLatest();return;}
+  var before=LOGLINES[0].seq;
+  fetch("/syslog?before="+before+"&n=60&"+logParams(),{cache:"no-store"}).then(function(r){return r.json();})
+    .then(function(j){ if(!j)return; logMeta={first:j.first,next:j.next,count:j.count}; logMore=!!j.more;
+      logViewingHistory=true;
+      var older=logMap(j);
+      if(older.length){ var h0=logEl.scrollHeight; LOGLINES=older.concat(LOGLINES);
+        renderLog(); logEl.scrollTop+=(logEl.scrollHeight-h0); }
+      else renderLog();
+    }).catch(function(){});
+}
+var logTimer=null;
+function logHidden(){return logEl.classList.contains("hidden");}
+function logAuto(){ if(logTimer){clearInterval(logTimer);logTimer=null;}
+  if(!logHidden()&&document.getElementById("logauto").checked)
+    logTimer=setInterval(function(){ if(!logViewingHistory) loadLatest(); },5000); }
 document.getElementById("log-toggle").onclick=function(){
   logEl.classList.toggle("hidden");
-  this.textContent=logEl.classList.contains("hidden")?"Show":"Hide";
+  this.textContent=logHidden()?"Show":"Hide";
+  if(!logHidden()) loadLatest();
+  logAuto();
 };
+document.getElementById("logolder").onclick=loadOlder;
+document.getElementById("loglatest").onclick=loadLatest;
+document.getElementById("logauto").onchange=logAuto;
+// text/source/level → re-query the FULL history (debounced, resets to newest); from/to → local only
+function logRequery(){ if(logQTimer)clearTimeout(logQTimer); logQTimer=setTimeout(loadLatest,300); }
+["logq","loglvl","logsrc"].forEach(function(id){var el=document.getElementById(id);
+  if(el){el.oninput=function(){renderLog();logRequery();}; el.onchange=function(){renderLog();logRequery();};}});
+["logfrom","logto"].forEach(function(id){var el=document.getElementById(id);
+  if(el){el.oninput=renderLog; el.onchange=renderLog;}});
+document.getElementById("logclear").onclick=function(){document.getElementById("logq").value="";
+  document.getElementById("loglvl").value="7";document.getElementById("logsrc").value="";
+  document.getElementById("logfrom").value="";document.getElementById("logto").value="";loadLatest();};
+loadLatest(); logAuto();
 
 // ---- SSE wiring ----
 function handle(d){
@@ -616,7 +890,7 @@ function connect(){
   es.onopen=function(){boardUp(true);};
   es.onerror=function(){boardUp(false);};
   es.addEventListener("state",function(e){try{handle(JSON.parse(e.data));}catch(x){}});
-  es.addEventListener("log",function(e){ logLine(typeof e.data==="string"?e.data:""); });
+  // Device Log now polls the /syslog ring (history + filters) instead of the live SSE log stream.
   es.onmessage=function(e){ if(e.data&&e.data.charAt(0)==="{"){ try{var d=JSON.parse(e.data);if(d&&d.id)handle(d);}catch(x){} } };
 }
 // On resume (tab refocus / page restored from bfcache / network back), force a fresh stream + state
@@ -635,24 +909,145 @@ function tickClock(){
 }
 setInterval(tickClock,1000); tickClock();
 connect();
+// ---- Descaling countdown (/descale): fixed ~40-min estimate, ticked locally, resynced 5s ----
+(function(){
+  function gid(id){return document.getElementById(id);}
+  var DC={active:false,total:2400,end:0,doneAt:0};
+  function fmtMS(s){s=Math.max(0,s|0);var m=Math.floor(s/60),ss=s%60;return m+":"+(ss<10?"0":"")+ss;}
+  function renderDescale(){
+    var bar=gid("descalebar"); if(!bar) return;
+    if(DC.active){
+      var rem=Math.max(0,Math.round((DC.end-Date.now())/1000));
+      var pct=DC.total>0?Math.min(100,Math.round((DC.total-rem)/DC.total*100)):0;
+      bar.classList.remove("done"); bar.classList.add("show");
+      gid("dc-title").textContent="Descaling in progress";
+      gid("dc-time").textContent=rem>0?fmtMS(rem):"Finishing…";
+      gid("dc-bar").style.width=pct+"%";
+      gid("dc-note").textContent="Estimated ~"+Math.round(DC.total/60)+" min remaining · resets when the toilet reports complete";
+    } else if(DC.doneAt && (Date.now()-DC.doneAt)<12000){
+      bar.classList.add("show","done");
+      gid("dc-title").textContent="Descaling complete";
+      gid("dc-time").textContent="Done";
+      gid("dc-bar").style.width="100%";
+      gid("dc-note").textContent="The descaling cycle has finished.";
+    } else { bar.classList.remove("show","done"); }
+  }
+  function syncDescale(j){
+    if(!j) return;
+    if(j.active){ DC.active=true; DC.total=j.total||DC.total; DC.end=Date.now()+(j.remaining||0)*1000; DC.doneAt=0; }
+    else { if(DC.active) DC.doneAt=Date.now(); DC.active=false; }
+    renderDescale();
+  }
+  function loadDescale(){fetch("/descale",{cache:"no-store"}).then(function(r){return r.json();})
+    .then(syncDescale).catch(function(){});}
+  window.syncDescale=syncDescale;   // exposed for QA injection
+  loadDescale(); setInterval(loadDescale,5000); setInterval(renderDescale,1000);
+})();
+// ---- System Resources (/resources): RAM meter + flash partition map (PSRAM off => not present) ----
+(function(){
+  function gid(id){return document.getElementById(id);}
+  function esc(s){return (s||"").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");}
+  function fmtB(n){ n=n||0; if(n>=1048576) return (n/1048576).toFixed(n>=10485760?0:1)+" MB"; if(n>=1024) return Math.round(n/1024)+" KB"; return n+" B"; }
+  function setBar(id,used,total){var pct=total>0?Math.round(used/total*100):0; var b=gid(id); if(!b)return 0; b.style.width=pct+"%"; b.className=pct>=90?"crit":pct>=75?"warn":""; return pct;}
+  function renderRes(j){
+    if(!j||!gid("sysres")) return;
+    var rt=j.ram_total||0, ru=rt-(j.ram_free||0), rp=setBar("r-rambar",ru,rt);
+    gid("r-ram").textContent=rp+"% · "+fmtB(ru)+" / "+fmtB(rt);
+    if(j.psram_total>0){var pu=j.psram_total-(j.psram_free||0),pp=setBar("r-psbar",pu,j.psram_total); gid("r-ps").textContent=pp+"% · "+fmtB(pu)+" / "+fmtB(j.psram_total);}
+    else{gid("r-ps").textContent="not present"; gid("r-psbar").style.width="0%";}
+    if(j.app_slot>0){var au=j.app_used||0,ap=setBar("r-flbar",au,j.app_slot); gid("r-fl").textContent=ap+"% · "+fmtB(au)+" / "+fmtB(j.app_slot);}
+    else{gid("r-fl").textContent="—"; gid("r-flbar").style.width="0%";}
+    var parts=j.parts||[],html="",ft=j.flash_total||0;
+    gid("r-parthd").textContent="Flash partitions ("+fmtB(ft)+")";
+    parts.forEach(function(p){var run=(p.label===j.run);
+      var right=(p.used!=null)?(fmtB(p.used)+" / "+fmtB(p.size)+" · "+Math.round(p.used/p.size*100)+"%"):fmtB(p.size);
+      html+="<div class=\"prow"+(run?" run":"")+"\"><span class=\"pn\">"+esc(p.label)+"</span><span class=\"ps\">"+esc(right)+"</span></div>";});
+    gid("r-parts").innerHTML=html;
+  }
+  function loadRes(){fetch("/resources",{cache:"no-store"}).then(function(r){return r.json();}).then(renderRes).catch(function(){});}
+  loadRes(); setInterval(loadRes,5000);
+})();
 </script>
 </body>
 </html>
 )DASH";
 
 bool DashboardHandler::canHandle(AsyncWebServerRequest *request) const {
-  if (request->method() != HTTP_GET)
-    return false;
   char buf[AsyncWebServerRequest::URL_BUF_SIZE];
   StringRef url = request->url_to(buf);
-  return url == "/" || url == "/index.html" || url == "/fonts.css" || url == "/bg.jpg" || url == "/bgp.jpg";
+  // Tagged control endpoint: the dashboard POSTs here so its commands log as "Web UI" (Home
+  // Assistant uses the native API, never REST, so it stays "HA"). Registered ahead of web_server.
+  if (request->method() == HTTP_POST)
+    return url == "/cmd";
+  if (request->method() != HTTP_GET)
+    return false;
+  return url == "/" || url == "/index.html" || url == "/fonts.css" || url == "/bg.jpg" || url == "/bgp.jpg" ||
+         url == "/descale" || url == "/resources" || url == "/syslog";
+}
+
+// Dispatch a dashboard command to the matching entity, attributing it to the web UI. Returns true
+// if an entity was found and actioned. Runs synchronously, so the frames the action enqueues are
+// stamped WEB before we restore the source to HA.
+static bool dispatch_web_command_(const std::string &domain, const std::string &name, const std::string &action,
+                                  const std::string &option) {
+  auto *hub = sensowash_serial::global_sensowash;
+  if (hub != nullptr)
+    hub->set_command_source(sensowash_serial::CmdSource::WEB);
+  bool ok = false;
+  if (domain == "switch") {
+    for (auto *sw : App.get_switches()) {
+      if (sw->get_name() == name) {
+        if (action == "toggle")
+          sw->toggle();
+        else if (action == "turn_on")
+          sw->turn_on();
+        else if (action == "turn_off")
+          sw->turn_off();
+        ok = true;
+        break;
+      }
+    }
+  } else if (domain == "select") {
+    for (auto *sel : App.get_selects()) {
+      if (sel->get_name() == name) {
+        sel->make_call().set_option(option).perform();
+        ok = true;
+        break;
+      }
+    }
+  } else if (domain == "button") {
+    for (auto *btn : App.get_buttons()) {
+      if (btn->get_name() == name) {
+        btn->press();
+        ok = true;
+        break;
+      }
+    }
+  }
+  if (hub != nullptr)
+    hub->set_command_source(sensowash_serial::CmdSource::HA);
+  return ok;
 }
 
 void DashboardHandler::handleRequest(AsyncWebServerRequest *request) {
   char buf[AsyncWebServerRequest::URL_BUF_SIZE];
   StringRef url = request->url_to(buf);
+  if (url == "/cmd") {
+    auto val = [&](const char *k) -> std::string {
+      auto *p = request->getParam(k);
+      return p != nullptr ? std::string(p->value().c_str()) : std::string();
+    };
+    std::string domain = val("d"), name = val("n"), action = val("a"), option = val("o");
+    if (domain.empty() || name.empty() || action.empty()) {
+      request->send(400, "text/plain", "missing d/n/a");
+      return;
+    }
+    bool ok = dispatch_web_command_(domain, name, action, option);
+    request->send(ok ? 200 : 404, "text/plain", ok ? "ok" : "not found");
+    return;
+  }
   if (url == "/fonts.css") {
-    // Brand font as a separate, immutably-cached stylesheet so the main page stays lean.
+    // Page font as a separate, immutably-cached stylesheet so the main page stays lean.
     auto *res = request->beginResponse(200, "text/css; charset=utf-8", (const uint8_t *) FONTS_CSS,
                                        sizeof(FONTS_CSS) - 1);
     res->addHeader("Cache-Control", "public, max-age=31536000, immutable");
@@ -667,10 +1062,283 @@ void DashboardHandler::handleRequest(AsyncWebServerRequest *request) {
     request->send(res);
     return;
   }
+  if (url == "/descale") {
+    // Descaling-countdown state for the banner. Tiny,
+    // fixed-size JSON on the stack — no heap growth. Timer lives in the sensowash_serial hub.
+    auto *hub = sensowash_serial::global_sensowash;
+    char j[96];
+    if (hub != nullptr) {
+      snprintf(j, sizeof(j), "{\"active\":%s,\"remaining\":%u,\"total\":%u}", hub->descale_active() ? "true" : "false",
+               (unsigned) hub->descale_remaining_s(), (unsigned) hub->descale_total_s());
+    } else {
+      snprintf(j, sizeof(j), "{\"active\":false,\"remaining\":0,\"total\":0}");
+    }
+    auto *res = request->beginResponse(200, "application/json", std::string(j));
+    res->addHeader("Cache-Control", "no-store");
+    request->send(res);
+    return;
+  }
+  if (url == "/resources") {
+    auto *res = request->beginResponse(200, "application/json", build_resources_json_());
+    res->addHeader("Cache-Control", "no-store");
+    request->send(res);
+    return;
+  }
+  if (url == "/syslog") {
+    // Belt-and-braces: never build a response on a momentarily-tight internal heap (the response is
+    // ~11 KB, but this guarantees we can't OOM-abort a web request even in a bad moment).
+    if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL) < 45000) {
+      request->send(503, "text/plain", "busy");
+      return;
+    }
+    auto qp = [&](const char *k) -> std::string {
+      auto *p = request->getParam(k);
+      return p != nullptr ? std::string(p->value().c_str()) : std::string();
+    };
+    uint32_t before = (uint32_t) strtoul(qp("before").c_str(), nullptr, 10);  // 0 = newest tail
+    uint16_t n = (uint16_t) strtoul(qp("n").c_str(), nullptr, 10);            // 0 -> default 60
+    std::string q = qp("q"), src = qp("src"), lvls = qp("lvl");
+    uint8_t maxlvl = lvls.empty() ? 7 : (uint8_t) strtoul(lvls.c_str(), nullptr, 10);
+    std::string json =
+        global_web_dashboard != nullptr
+            ? global_web_dashboard->get_logs_json(before, n, q.c_str(), src.c_str(), maxlvl)
+            : std::string("{\"lines\":[],\"first\":0,\"next\":0,\"count\":0,\"oldest\":0,\"more\":false}");
+    auto *res = request->beginResponse(200, "application/json", json);
+    res->addHeader("Cache-Control", "no-store");
+    request->send(res);
+    return;
+  }
   request->send(200, "text/html; charset=utf-8", DASHBOARD_HTML);
 }
 
+// ----------------------------- device-log ring -----------------------------
+// Runs in the logger's context (main loop / task-log drain). Keep it tiny and lock-light: format
+// the line on the stack, then a short memcpy under log_lock_. MUST NOT log or touch flash here.
+void WebDashboard::add_log_line_(uint8_t level, const char *tag, const char *message) {
+  if (this->logs_ == nullptr)
+    return;
+  (void) tag;  // `message` carries the line body incl. the "[HA]/[Web UI]/[System]/[Toilet]" source tag
+  char line[LOG_LINE_LEN];
+  size_t pos = 0;
+  const time_t now = ::time(nullptr);
+  if (now > 1000000000) {  // prefix wall-clock time once the board clock is set
+    struct tm t;
+    localtime_r(&now, &t);
+    int n = snprintf(line, sizeof(line), "%02d:%02d:%02d ", t.tm_hour, t.tm_min, t.tm_sec);
+    if (n > 0)
+      pos = (size_t) n < sizeof(line) ? (size_t) n : sizeof(line) - 1;
+  }
+  for (const char *p = message; p != nullptr && *p != '\0' && pos < sizeof(line) - 1; ++p) {
+    if (*p == '\033') {  // drop ANSI colour escapes
+      while (*p != '\0' && *p != 'm')
+        ++p;
+      if (*p == '\0')
+        break;
+      continue;
+    }
+    if (*p == '\n' || *p == '\r')
+      continue;
+    line[pos++] = *p;
+  }
+  line[pos] = '\0';
+
+  LockGuard lock(this->log_lock_);
+  LogRing &L = *this->logs_;
+  memcpy(L.lines[L.head], line, pos + 1);
+  L.lvl[L.head] = level;
+  L.head = (L.head + 1) % LOG_LINES;
+  if (L.count < LOG_LINES)
+    L.count++;
+  L.total++;
+}
+
+// Case-insensitive substring test: is `needle_lc` (already lowercased) contained in `hay`?
+static bool ci_contains_(const char *hay, const char *needle_lc) {
+  if (needle_lc == nullptr || *needle_lc == '\0')
+    return true;
+  for (const char *h = hay; *h != '\0'; ++h) {
+    const char *a = h, *b = needle_lc;
+    while (*a != '\0' && *b != '\0') {
+      char ca = *a;
+      if (ca >= 'A' && ca <= 'Z')
+        ca += 32;
+      if (ca != *b)
+        break;
+      ++a;
+      ++b;
+    }
+    if (*b == '\0')
+      return true;
+  }
+  return false;
+}
+
+// Serialise a BOUNDED, filtered PAGE of the deep ring directly into a pre-reserved buffer — never a
+// whole-ring copy or dump (that fragments the internal heap and crashes). The ring lives in PSRAM and is read in place;
+// only up to `n` matching lines (<= LOG_PAGE_MAX) are emitted, so the internal-heap cost is a single
+// ~11 KB reserve at n=60 regardless of the 10 000-line depth. With no q/src filter the newest-first
+// walk collects its `n` lines in the first `n` slots and stops, so the common auto-refresh tail
+// scans only ~60 lines under the lock; a text/source search walks deeper but stays bounded and is
+// user-initiated + debounced. Returns lines oldest-first plus ring bounds + a `more` paging flag.
+std::string WebDashboard::get_logs_json(uint32_t before, uint16_t n, const char *q, const char *src,
+                                        uint8_t maxlvl) {
+  if (n == 0)
+    n = 60;
+  if (n > LOG_PAGE_MAX)
+    n = LOG_PAGE_MAX;
+
+  // Lowercase the query once for the case-insensitive scan.
+  char ql[64];
+  size_t qn = 0;
+  if (q != nullptr)
+    for (const char *p = q; *p != '\0' && qn < sizeof(ql) - 1; ++p) {
+      char c = *p;
+      if (c >= 'A' && c <= 'Z')
+        c += 32;
+      ql[qn++] = c;
+    }
+  ql[qn] = '\0';
+
+  // Source filter → the bracket tag the firmware stamps into each line body.
+  const char *src_needle = nullptr;
+  if (src != nullptr && *src != '\0') {
+    if (strcmp(src, "HA") == 0)
+      src_needle = "[HA]";
+    else if (strcmp(src, "Web UI") == 0)
+      src_needle = "[Web UI]";
+    else if (strcmp(src, "System") == 0)
+      src_needle = "[System";
+    else if (strcmp(src, "Toilet") == 0)
+      src_needle = "[Toilet]";
+  }
+
+  std::string j;
+  j.reserve((size_t) n * (LOG_LINE_LEN + 40) + 192);  // sized to the PAGE, not the ring; no reallocs
+  j = "{\"lines\":[";
+
+  uint32_t first_seq = 0, next_seq = 0, ring_count = 0, oldest_ret = 0;
+  bool more = false;
+  char b[12];
+
+  // A row (slot) matches the active filters. Small helper so both passes test identically.
+  auto matches = [&](LogRing &L, uint32_t slot) -> bool {
+    if (L.lvl[slot] > maxlvl)
+      return false;
+    const char *m = L.lines[slot];
+    if (src_needle != nullptr && strstr(m, src_needle) == nullptr)
+      return false;
+    if (qn != 0 && !ci_contains_(m, ql))
+      return false;
+    return true;
+  };
+
+  {
+    LockGuard lock(this->log_lock_);  // held for the in-place scan + append into the reserved buffer
+    if (this->logs_ != nullptr) {
+      LogRing &L = *this->logs_;
+      ring_count = L.count;
+      next_seq = L.total;
+      first_seq = L.total - L.count;  // oldest sequence still present
+      uint32_t start = (before == 0 || before > L.total) ? L.total : before;
+
+      // TWO-PASS, NO STACK ARRAYS. An earlier version collected matches into two
+      // uint32_t[LOG_PAGE_MAX] locals (~1.6 KB) which overflowed the small esp-idf httpd worker
+      // stack and corrupted its TLS — the panic surfaced later in LWIP's pthread_getspecific on the
+      // socket-send path (LoadProhibited under load). We now keep only scalars on the stack.
+      // Pass 1: walk newest→oldest below `start`, count up to n matches, remember the OLDEST match
+      // seq (= where pass 2 begins) and whether older matches remain.
+      uint16_t got = 0;
+      uint32_t emit_from = start;  // lowered to the oldest seq we will emit
+      uint32_t seq = start;
+      while (seq > first_seq && got < n) {
+        seq--;
+        uint32_t slot = (L.head + LOG_LINES - (L.total - seq)) % LOG_LINES;
+        if (!matches(L, slot))
+          continue;
+        got++;
+        emit_from = seq;
+        oldest_ret = seq;
+      }
+      more = (got == n) && (seq > first_seq);  // stopped on the page cap, older matches may remain
+
+      // Pass 2: walk oldest→newest across [emit_from, start), emitting matches in order. Exactly the
+      // same `got` matches, now oldest-first, straight into the reserved buffer — no arrays.
+      bool first_out = true;
+      for (uint32_t s = emit_from; s < start; s++) {
+        uint32_t slot = (L.head + LOG_LINES - (L.total - s)) % LOG_LINES;
+        if (!matches(L, slot))
+          continue;
+        if (!first_out)
+          j += ',';
+        first_out = false;
+        j += "{\"l\":";
+        snprintf(b, sizeof(b), "%u", (unsigned) L.lvl[slot]);
+        j += b;
+        j += ",\"s\":";
+        snprintf(b, sizeof(b), "%u", (unsigned) s);
+        j += b;
+        j += ",\"m\":\"";
+        for (const char *p = L.lines[slot]; *p != '\0'; ++p) {
+          char c = *p;
+          if (c == '"' || c == '\\') {
+            j += '\\';
+            j += c;
+          } else if ((unsigned char) c >= 0x20) {
+            j += c;
+          }
+        }
+        j += "\"}";
+      }
+    }
+  }
+
+  j += "],\"first\":";
+  snprintf(b, sizeof(b), "%u", (unsigned) first_seq);
+  j += b;
+  j += ",\"next\":";
+  snprintf(b, sizeof(b), "%u", (unsigned) next_seq);
+  j += b;
+  j += ",\"count\":";
+  snprintf(b, sizeof(b), "%u", (unsigned) ring_count);
+  j += b;
+  j += ",\"oldest\":";
+  snprintf(b, sizeof(b), "%u", (unsigned) oldest_ret);
+  j += b;
+  j += ",\"more\":";
+  j += (more ? "true" : "false");
+  j += "}";
+  return j;
+}
+
 void WebDashboard::setup() {
+  global_web_dashboard = this;
+  // Deep device-log ring in PSRAM (~1.6 MB for 10 000 lines). PSRAM is in CAPS_ALLOC mode, so this
+  // heap_caps_calloc is the ONLY thing that ever touches it — operator new / std::string keep using
+  // internal RAM. Allocated ONCE here and only ever read in place (see get_logs_json), so the deep
+  // history costs the internal heap nothing. If PSRAM is unavailable the ring stays null and /syslog
+  // returns empty; we deliberately do NOT fall back to a 1.6 MB internal alloc.
+  this->logs_ = (LogRing *) heap_caps_calloc(1, sizeof(LogRing), MALLOC_CAP_SPIRAM);
+  if (this->logs_ != nullptr) {
+    ESP_LOGI(TAG, "Device log: %u-line PSRAM ring (%u bytes)", (unsigned) LOG_LINES,
+             (unsigned) sizeof(LogRing));
+  } else {
+    ESP_LOGE(TAG, "Device log: PSRAM ring alloc failed; /syslog disabled");
+  }
+  // Cache the running-app flash figures ONCE for the System Resources "Flash (app slot)" meter.
+  // Light segment-header walk (running_app_image_size_) — never per-request, never the heavy
+  // whole-image read that browned out earlier. Safe to run here at setup (before serving traffic).
+  this->app_used_ = running_app_image_size_();
+  {
+    const esp_partition_t *run = esp_ota_get_running_partition();
+    this->app_slot_ = (run != nullptr) ? run->size : 0;
+  }
+  ESP_LOGI(TAG, "Flash app slot: %u / %u bytes", (unsigned) this->app_used_, (unsigned) this->app_slot_);
+  if (logger::global_logger != nullptr) {
+    logger::global_logger->add_log_callback(
+        this, [](void *self, uint8_t level, const char *tag, const char *message, size_t) {
+          static_cast<WebDashboard *>(self)->add_log_line_(level, tag, message);
+        });
+  }
   this->base_->add_handler(new DashboardHandler());  // NOLINT(cppcoreguidelines-owning-memory)
 }
 

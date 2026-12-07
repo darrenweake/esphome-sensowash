@@ -12,7 +12,23 @@
 namespace esphome {
 namespace sensowash_serial {
 
-static const char *const TAG = "sensowash_serial";
+static const char *const TAG = "SensoWash";
+
+// Single-instance pointer (see header) — set in setup(), used by the web dashboard to tag source.
+SensowashSerial *global_sensowash = nullptr;  // NOLINT(cppcoreguidelines-avoid-non-const-global-variables)
+
+// ANSI colours embedded in the message body so the console shows info=blue, warnings=orange,
+// errors=red. ESPHome still colours the "[I]/[W]/[E][tag:line]:" header by log level; these colour
+// the message text. The web dashboard strips ANSI and applies its own CSS, so it's unaffected.
+// Orange isn't a base ANSI colour, so warnings use a 256-colour code.
+#define SW_C_INFO "\033[0;34m"        // blue
+#define SW_C_WARN "\033[0;38;5;208m"  // orange (256-colour)
+#define SW_C_ERR "\033[1;31m"         // bold red
+#define SW_C_RST "\033[0m"
+// Colour-wrapped log macros (format must be a string literal so the colour codes concatenate).
+#define LOGI_C(tag, fmt, ...) ESP_LOGI(tag, SW_C_INFO fmt SW_C_RST, ##__VA_ARGS__)
+#define LOGW_C(tag, fmt, ...) ESP_LOGW(tag, SW_C_WARN fmt SW_C_RST, ##__VA_ARGS__)
+#define LOGE_C(tag, fmt, ...) ESP_LOGE(tag, SW_C_ERR fmt SW_C_RST, ##__VA_ARGS__)
 
 // 128-bit GATT UUIDs (reverse-engineered, proven).
 static const char *const SERVICE_UUID = "00011111-0405-0607-0809-0a0b0c0d11ff";
@@ -32,6 +48,11 @@ static const uint8_t OP_WATER_FLOW = 0x22;
 static const uint8_t OP_WATER_TEMP = 0x23;
 static const uint8_t OP_TIME_REPLY = 0x2B;
 static const uint8_t OP_ENERGY_SAVING = 0x47;
+static const uint8_t OP_START_DESCALING = 0x63;
+
+// Descaling countdown: the toilet reports no cycle-remaining time, so the dashboard shows a
+// fixed ~40-minute estimate, armed when the command is sent / the toilet reports "running".
+static const uint32_t DESCALE_DURATION_MS = 40UL * 60UL * 1000UL;
 
 // Request opcodes used on connect.
 static const uint8_t OP_REQ_FUNC_CONFIG = 0x50;
@@ -76,12 +97,13 @@ void SensowashSerial::forget_key() {
   std::array<uint8_t, 4> sentinel{0xFF, 0xFF, 0xFF, 0xFF};
   this->pref_.save(&sentinel);
   global_preferences->sync();
-  ESP_LOGW(TAG, "Pairing key cleared from NVS; rebooting to re-enroll on next connect");
+  LOGW_C(TAG, "Pairing key cleared from NVS; rebooting to re-enroll on next connect");
   delay(100);  // let the log line flush before the reboot
   App.safe_reboot();
 }
 
 void SensowashSerial::setup() {
+  global_sensowash = this;  // let the web dashboard tag its commands as WEB
   // A stored (learned) key takes precedence over a configured default; both end up identical
   // for a given toilet, but a learned key proves the enrollment actually happened.
   this->pref_ = global_preferences->make_preference<std::array<uint8_t, 4>>(fnv1_hash("sensowash_serial_key"));
@@ -91,11 +113,11 @@ void SensowashSerial::setup() {
       // Sentinel written by forget_key(): pairing was deliberately cleared -> enroll on next connect
       // (this also overrides any configured handshake_key, matching "stored takes precedence").
       this->key_known_ = false;
-      ESP_LOGI(TAG, "Stored handshake key was cleared; will enroll on next connect");
+      LOGI_C(TAG, "Stored handshake key was cleared; will enroll on next connect");
     } else {
       std::memcpy(this->key_, stored.data(), 4);
       this->key_known_ = true;
-      ESP_LOGI(TAG, "Loaded stored handshake key %02x%02x%02x%02x", this->key_[0], this->key_[1], this->key_[2],
+      LOGI_C(TAG, "Loaded stored handshake key %02x%02x%02x%02x", this->key_[0], this->key_[1], this->key_[2],
                this->key_[3]);
     }
   }
@@ -108,7 +130,7 @@ void SensowashSerial::setup() {
     if (wp[0] <= 2) this->water_flow_index_ = wp[0];
     if (wp[1] <= 4) this->nozzle_position_index_ = wp[1];
     if (wp[2] <= 3) this->wash_water_temp_index_ = wp[2];
-    ESP_LOGI(TAG, "Loaded wash params flow=%u nozzle=%u temp=%u", wp[0], wp[1], wp[2]);
+    LOGI_C(TAG, "Loaded wash params flow=%u nozzle=%u temp=%u", wp[0], wp[1], wp[2]);
   }
 }
 
@@ -126,7 +148,7 @@ void SensowashSerial::loop() {
   // Enrollment timeout warning (does not abort — the toilet can take several seconds).
   if (this->handshake_state_ == HandshakeState::AWAITING_KEY && !this->awaiting_key_logged_ &&
       (millis() - this->awaiting_key_since_) > HANDSHAKE_TIMEOUT_MS) {
-    ESP_LOGW(TAG, "Still waiting for handshake key after %us; the toilet may be slow to disclose it",
+    LOGW_C(TAG, "Still waiting for handshake key after %us; the toilet may be slow to disclose it",
              (unsigned) (HANDSHAKE_TIMEOUT_MS / 1000));
     this->awaiting_key_logged_ = true;
   }
@@ -134,9 +156,15 @@ void SensowashSerial::loop() {
   // Paced outbound command queue. The toilet's serial bridge drops back-to-back writes.
   if (this->handshake_state_ == HandshakeState::READY && !this->tx_queue_.empty() &&
       (millis() - this->last_tx_ms_) >= TX_INTERVAL_MS) {
-    auto frame = this->tx_queue_.front();
+    TxItem item = this->tx_queue_.front();
     this->tx_queue_.erase(this->tx_queue_.begin());
-    ESP_LOGI(TAG, "TX %s", format_hex_pretty(frame).c_str());
+    const std::vector<uint8_t> &frame = item.frame;
+    uint8_t op = frame.size() > 3 ? frame[3] : 0;
+    std::vector<uint8_t> payload;
+    if (frame.size() > 5)
+      payload.assign(frame.begin() + 4, frame.end() - 1);  // strip 4-byte header + 1-byte checksum
+    LOGI_C(TAG, "Transmit: [%s] %s %s", source_label_(item.source, item.note).c_str(),
+           describe_tx_(op, payload).c_str(), format_hex_pretty(frame).c_str());
     this->write_raw_(this->write_handle_, frame);
     this->last_tx_ms_ = millis();
     this->led_flash_until_ms_ = millis() + LED_TX_FLASH_MS;  // blink the status LED while transmitting
@@ -149,12 +177,18 @@ void SensowashSerial::loop() {
     esp_ble_gap_read_rssi(this->parent()->get_remote_bda());
   }
 
-  // The toilet never pushes seat occupancy, so re-request toilet-state on a slow cadence to keep the
-  // Seat Occupied sensor live. 30s is ~30x gentler than the official app's 1s wash poll.
+  // The toilet never pushes seat occupancy, descaling state, or its function config, so re-request them
+  // on a slow cadence to keep those entities live. 30s is ~30x gentler than the app's 1s poll.
+  // Func-config (0x50) is included because it carries Night Light + Feedback Tones + Auto Lid Open/Close
+  // + Comfort Wash — the toilet only replies with 0x51 sporadically, and requesting it ONLY on connect
+  // (during the busy connect burst, on a −90dBm+ link) meant the reply was often lost and Night Light
+  // stayed "unknown". Polling it lets a lost reply self-heal within 30s.
   if (this->handshake_state_ == HandshakeState::READY &&
       (millis() - this->last_seat_poll_ms_) >= SEAT_POLL_INTERVAL_MS) {
     this->last_seat_poll_ms_ = millis();
-    this->enqueue_command(OP_REQ_TOILET_STATE);
+    this->enqueue_system_(OP_REQ_TOILET_STATE, {}, "30s seat poll");
+    this->enqueue_system_(OP_REQ_DESCALING_STATE, {}, "30s descale poll");
+    this->enqueue_system_(OP_REQ_FUNC_CONFIG, {}, "30s config poll");
   }
 
   // One-shot re-poll shortly after an action command so optimistically-shown state (e.g. Dryer set
@@ -162,14 +196,14 @@ void SensowashSerial::loop() {
   if (this->handshake_state_ == HandshakeState::READY && this->pending_poll_ms_ != 0 &&
       (int32_t) (millis() - this->pending_poll_ms_) >= 0) {
     this->pending_poll_ms_ = 0;
-    this->enqueue_command(OP_REQ_TOILET_STATE);
+    this->enqueue_system_(OP_REQ_TOILET_STATE, {}, "post-command recheck");
   }
 
   // Liveness watchdog (see header): if READY but no reply for RX_WATCHDOG_MS, the link has likely died
   // silently with no disconnect event — force a disconnect so ESPHome's auto-reconnect recovers it.
   if (this->handshake_state_ == HandshakeState::READY &&
       (millis() - this->last_rx_ms_) >= RX_WATCHDOG_MS) {
-    ESP_LOGW(TAG, "No toilet reply for %us while connected — forcing reconnect (silent-link watchdog)",
+    LOGW_C(TAG, "No toilet reply for %us while connected — forcing reconnect (silent-link watchdog)",
              (unsigned) (RX_WATCHDOG_MS / 1000));
     this->last_rx_ms_ = millis();  // prevent immediate re-trigger before the disconnect lands
     this->parent()->disconnect();
@@ -222,10 +256,136 @@ bool SensowashSerial::parse_frame_(const uint8_t *data, uint16_t data_len, uint8
 
 void SensowashSerial::enqueue_command(uint8_t opcode, const std::vector<uint8_t> &payload) {
   if (this->handshake_state_ != HandshakeState::READY) {
-    ESP_LOGW(TAG, "Dropping command 0x%02X: not connected", opcode);
+    LOGW_C(TAG, "Dropping command 0x%02X: not connected", opcode);
     return;
   }
-  this->tx_queue_.push_back(this->build_frame_(opcode, payload));
+  // Entity-initiated: attribute to the active source (HA by default, WEB during a dashboard /cmd).
+  this->tx_queue_.push_back(TxItem{this->build_frame_(opcode, payload), this->active_source_, nullptr});
+  // Start Descaling was actually sent (web UI or HA) -> arm the dashboard countdown now, so it
+  // appears the instant the button + confirmation is pressed, not on the next descaling-state poll.
+  if (opcode == OP_START_DESCALING)
+    this->arm_descale_timer_();
+}
+
+// Start/refresh the ~40-min descaling countdown. Idempotent while already running so a mid-cycle
+// "Descaling running" poll doesn't keep pushing the finish line back.
+void SensowashSerial::arm_descale_timer_() {
+  if (this->descale_active_)
+    return;
+  this->descale_active_ = true;
+  this->descale_end_ms_ = millis() + DESCALE_DURATION_MS;
+  LOGI_C(TAG, "Descaling countdown armed (~%u min)", (unsigned) (DESCALE_DURATION_MS / 60000));
+}
+
+uint32_t SensowashSerial::descale_total_s() const { return DESCALE_DURATION_MS / 1000; }
+
+uint32_t SensowashSerial::descale_remaining_s() const {
+  if (!this->descale_active_)
+    return 0;
+  int32_t rem = (int32_t) (this->descale_end_ms_ - millis());  // wrap-safe difference
+  return rem > 0 ? (uint32_t) (rem / 1000) : 0;                 // 0 = elapsed but not yet reported complete
+}
+
+void SensowashSerial::enqueue_system_(uint8_t opcode, const std::vector<uint8_t> &payload, const char *note) {
+  if (this->handshake_state_ != HandshakeState::READY) {
+    LOGW_C(TAG, "Dropping command 0x%02X: not connected", opcode);
+    return;
+  }
+  this->tx_queue_.push_back(TxItem{this->build_frame_(opcode, payload), CmdSource::SYSTEM, note});
+}
+
+// ---------------------------------------------------------------------------
+// Plain-English log decoding
+// ---------------------------------------------------------------------------
+
+std::string SensowashSerial::source_label_(CmdSource source, const char *note) {
+  switch (source) {
+    case CmdSource::HA:
+      return "HA";
+    case CmdSource::WEB:
+      return "Web UI";
+    case CmdSource::SYSTEM:
+    default:
+      return note != nullptr ? std::string("System: ") + note : std::string("System");
+  }
+}
+
+std::string SensowashSerial::describe_tx_(uint8_t opcode, const std::vector<uint8_t> &p) {
+  // Option tables mirror the select platform so we log the actual chosen name, not the raw index.
+  static const char *const TEMP[] = {"Off", "Low", "Warm", "Hot"};         // seat temp + dryer
+  static const char *const NIGHT[] = {"Off", "On", "Auto"};                // night light
+  static const char *const FLOW[] = {"Low", "Medium", "High"};             // water flow
+  static const char *const WASHTEMP[] = {"Off", "Low", "Medium", "High"};  // wash water temp
+  // Decode payload[0] through an option table, falling back to the raw index if out of range.
+  auto opt = [&](const char *const *tbl, size_t n) -> std::string {
+    if (p.empty())
+      return "?";
+    if (p[0] < n)
+      return tbl[p[0]];
+    return std::to_string(p[0]);
+  };
+  auto on_off = [&]() -> const char * { return (!p.empty() && p[0]) ? "on" : "off"; };
+  char buf[48];
+  switch (opcode) {
+    case OP_STOP: return "stop wash/dryer";
+    case OP_REAR_WASH: return "start rear wash";
+    case OP_LADY_WASH: return "start lady wash";
+    case OP_DRYER: return "dryer: " + opt(TEMP, 4);
+    case 0x09: return "toggle lid";
+    case OP_COMFORT_WASH: return std::string("comfort wash: ") + on_off();
+    case OP_NOZZLE_POSITION:
+      if (!p.empty()) {
+        snprintf(buf, sizeof(buf), "set nozzle position: %u", (unsigned) (p[0] + 1));  // 0-based -> 1..5
+        return buf;
+      }
+      return "set nozzle position";
+    case OP_WATER_FLOW: return "set water flow: " + opt(FLOW, 3);
+    case OP_WATER_TEMP: return "set wash water temp: " + opt(WASHTEMP, 4);
+    case 0x25: return "set seat temperature: " + opt(TEMP, 4);
+    case OP_TIME_REPLY: return "time-sync reply";
+    case 0x40: return std::string("feedback beep: ") + on_off();
+    case 0x41: return "set night light: " + opt(NIGHT, 3);
+    case 0x43: return std::string("auto lid-open: ") + on_off();
+    case 0x44: return std::string("auto lid-close: ") + on_off();
+    case OP_ENERGY_SAVING: return std::string("energy-saving schedule: ") + on_off();
+    case OP_REQ_FUNC_CONFIG: return "request function config";
+    case OP_REQ_TOILET_STATE: return "request toilet state";
+    case OP_REQ_ERROR_CODES: return "request error codes";
+    case OP_REQ_SW_VERSION: return "request software version";
+    case OP_REQ_SERIAL: return "request serial number";
+    case OP_REQ_HW_VERSION: return "request hardware version";
+    case 0x60: return "nozzle self-clean";
+    case 0x61: return "nozzle manual clean";
+    case 0x62: return (!p.empty() && p[0] == 0x01) ? "holiday mode on (drain tank)" : "tank drain (EN1717)";
+    case 0x63: return "start descaling";
+    case OP_REQ_DESCALING_STATE: return "request descaling state";
+    case OP_REQ_DESCALING_REMAINING: return "request descaling days remaining";
+    default:
+      snprintf(buf, sizeof(buf), "command 0x%02X", opcode);
+      return buf;
+  }
+}
+
+std::string SensowashSerial::describe_rx_(uint8_t opcode, const std::vector<uint8_t> &p) {
+  char buf[48];
+  switch (opcode) {
+    case OP_TIME_REQUEST: return "toilet requests time";
+    case OP_RESP_FUNC_CONFIG: return "function config (settings readback)";
+    case OP_RESP_TOILET_STATE: {
+      bool occ = !p.empty() && bits(p[0], 2, 2);
+      bool dry = !p.empty() && bits(p[0], 4, 4);
+      return std::string("toilet state: seat ") + (occ ? "occupied" : "vacant") + ", dryer " + (dry ? "on" : "off");
+    }
+    case OP_RESP_ERROR_CODES: return "error/fault codes";
+    case OP_RESP_SW_VERSION: return "software version";
+    case OP_RESP_SERIAL: return "serial number";
+    case OP_RESP_HW_VERSION: return "hardware version";
+    case OP_RESP_DESCALING_STATE: return "descaling state";
+    case OP_RESP_DESCALING_REMAINING: return "descaling days remaining";
+    default:
+      snprintf(buf, sizeof(buf), "response 0x%02X", opcode);
+      return buf;
+  }
 }
 
 void SensowashSerial::set_dryer_mode(uint8_t index) {
@@ -312,10 +472,10 @@ void SensowashSerial::set_holiday_mode(bool state) {
     // this state back, so we track it optimistically and clear it on the next seat use.
     this->enqueue_command(0x62, {0x01});
     this->holiday_active_ = true;
-    ESP_LOGI(TAG, "Holiday mode ON (tank drain requested)");
+    LOGI_C(TAG, "Holiday mode ON (tank drain requested)");
   } else {
     this->holiday_active_ = false;
-    ESP_LOGI(TAG, "Holiday mode OFF");
+    LOGI_C(TAG, "Holiday mode OFF");
   }
   if (this->holiday_switch_ != nullptr)
     this->holiday_switch_->publish_state(state);
@@ -331,7 +491,7 @@ bool SensowashSerial::resolve_handles_() {
   auto *nt = this->parent()->get_characteristic(svc, espbt::ESPBTUUID::from_raw(NOTIFY_UUID));
   auto *hs = this->parent()->get_characteristic(svc, espbt::ESPBTUUID::from_raw(HANDSHAKE_UUID));
   if (wr == nullptr || nt == nullptr || hs == nullptr) {
-    ESP_LOGE(TAG, "Required SensoWash characteristics not found (write=%p notify=%p handshake=%p)", wr, nt, hs);
+    LOGE_C(TAG, "Required SensoWash characteristics not found (write=%p notify=%p handshake=%p)", wr, nt, hs);
     return false;
   }
   this->write_handle_ = wr->handle;
@@ -354,14 +514,14 @@ void SensowashSerial::enable_notify_(uint16_t char_handle) {
     cccd_handle = descr->handle;
   } else {
     cccd_handle = char_handle + 1;
-    ESP_LOGW(TAG, "CCCD not discoverable for char 0x%04X; writing value+1 (0x%04X) directly", char_handle,
+    LOGW_C(TAG, "CCCD not discoverable for char 0x%04X; writing value+1 (0x%04X) directly", char_handle,
              cccd_handle);
   }
   uint16_t enable = 1;
   auto status =
       esp_ble_gattc_write_char_descr(this->parent()->get_gattc_if(), this->parent()->get_conn_id(), cccd_handle,
                                      sizeof(enable), (uint8_t *) &enable, ESP_GATT_WRITE_TYPE_RSP, ESP_GATT_AUTH_REQ_NONE);
-  ESP_LOGI(TAG, "Enable-notify char=0x%04X cccd=0x%04X status=%d", char_handle, cccd_handle, status);
+  LOGI_C(TAG, "Enable-notify char=0x%04X cccd=0x%04X status=%d", char_handle, cccd_handle, status);
 }
 
 void SensowashSerial::write_raw_(uint16_t handle, const std::vector<uint8_t> &data) {
@@ -381,30 +541,30 @@ void SensowashSerial::gattc_event_handler(esp_gattc_cb_event_t event, esp_gatt_i
                                           esp_ble_gattc_cb_param_t *param) {
   switch (event) {
     case ESP_GATTC_CONNECT_EVT: {
-      ESP_LOGI(TAG, "GATTC CONNECT_EVT conn_id=%d", param->connect.conn_id);
+      LOGI_C(TAG, "GATTC CONNECT_EVT conn_id=%d", param->connect.conn_id);
       break;
     }
 
     case ESP_GATTC_OPEN_EVT: {
-      ESP_LOGI(TAG, "GATTC OPEN_EVT status=%d conn_id=%d mtu=%d", param->open.status, param->open.conn_id,
+      LOGI_C(TAG, "GATTC OPEN_EVT status=%d conn_id=%d mtu=%d", param->open.status, param->open.conn_id,
                param->open.mtu);
       break;
     }
 
     case ESP_GATTC_DISCONNECT_EVT: {
-      ESP_LOGW(TAG, "GATTC DISCONNECT_EVT reason=0x%02X conn_id=%d", param->disconnect.reason,
+      LOGW_C(TAG, "GATTC DISCONNECT_EVT reason=0x%02X conn_id=%d", param->disconnect.reason,
                param->disconnect.conn_id);
       this->reset_connection_();
       break;
     }
     case ESP_GATTC_CLOSE_EVT: {
-      ESP_LOGW(TAG, "GATTC CLOSE_EVT reason=0x%02X conn_id=%d", param->close.reason, param->close.conn_id);
+      LOGW_C(TAG, "GATTC CLOSE_EVT reason=0x%02X conn_id=%d", param->close.reason, param->close.conn_id);
       this->reset_connection_();
       break;
     }
 
     case ESP_GATTC_SEARCH_CMPL_EVT: {
-      ESP_LOGI(TAG, "GATTC SEARCH_CMPL_EVT (service discovery done)");
+      LOGI_C(TAG, "GATTC SEARCH_CMPL_EVT (service discovery done)");
       if (!this->resolve_handles_()) {
         break;
       }
@@ -420,10 +580,10 @@ void SensowashSerial::gattc_event_handler(esp_gattc_cb_event_t event, esp_gatt_i
       if (h == this->handshake_handle_) {
         // Now safe to issue the challenge / known-key write.
         if (this->key_known_) {
-          ESP_LOGI(TAG, "Writing known handshake key (skipping enrollment wait)");
+          LOGI_C(TAG, "Writing known handshake key (skipping enrollment wait)");
           this->write_raw_(this->handshake_handle_, {this->key_[0], this->key_[1], this->key_[2], this->key_[3]});
         } else {
-          ESP_LOGI(TAG, "No key known: writing 00000000 challenge and awaiting enrollment");
+          LOGI_C(TAG, "No key known: writing 00000000 challenge and awaiting enrollment");
           this->write_raw_(this->handshake_handle_, {0x00, 0x00, 0x00, 0x00});
           this->handshake_state_ = HandshakeState::AWAITING_KEY;
           this->awaiting_key_since_ = millis();
@@ -433,7 +593,7 @@ void SensowashSerial::gattc_event_handler(esp_gattc_cb_event_t event, esp_gatt_i
         // Subscribe the main notify channel next.
         auto st = esp_ble_gattc_register_for_notify(this->parent()->get_gattc_if(), this->parent()->get_remote_bda(),
                                                     this->notify_handle_);
-        ESP_LOGI(TAG, "register_for_notify(notify 0x%04X) -> %d", this->notify_handle_, st);
+        LOGI_C(TAG, "register_for_notify(notify 0x%04X) -> %d", this->notify_handle_, st);
       } else if (h == this->notify_handle_) {
         this->notify_subscribed_ = true;
         this->maybe_finish_();
@@ -444,7 +604,7 @@ void SensowashSerial::gattc_event_handler(esp_gattc_cb_event_t event, esp_gatt_i
     case ESP_GATTC_NOTIFY_EVT: {
       if (param->notify.handle == this->handshake_handle_) {
         if (this->handshake_state_ == HandshakeState::AWAITING_KEY && param->notify.value_len >= 4) {
-          ESP_LOGI(TAG, "Learned handshake key %02x%02x%02x%02x", param->notify.value[0], param->notify.value[1],
+          LOGI_C(TAG, "Learned handshake key %02x%02x%02x%02x", param->notify.value[0], param->notify.value[1],
                    param->notify.value[2], param->notify.value[3]);
           this->store_key_(param->notify.value);
           this->maybe_finish_();
@@ -471,7 +631,7 @@ void SensowashSerial::start_handshake_() {
   // Subscribe the handshake channel first; the rest is driven from REG_FOR_NOTIFY / NOTIFY events.
   auto st = esp_ble_gattc_register_for_notify(this->parent()->get_gattc_if(), this->parent()->get_remote_bda(),
                                               this->handshake_handle_);
-  ESP_LOGI(TAG, "register_for_notify(handshake 0x%04X) -> %d", this->handshake_handle_, st);
+  LOGI_C(TAG, "register_for_notify(handshake 0x%04X) -> %d", this->handshake_handle_, st);
 }
 
 void SensowashSerial::store_key_(const uint8_t *key) {
@@ -481,7 +641,7 @@ void SensowashSerial::store_key_(const uint8_t *key) {
   std::memcpy(arr.data(), key, 4);
   if (this->pref_.save(&arr)) {
     global_preferences->sync();
-    ESP_LOGI(TAG, "Persisted handshake key");
+    LOGI_C(TAG, "Persisted handshake key");
   }
 }
 
@@ -497,7 +657,7 @@ void SensowashSerial::finish_handshake_() {
   this->last_tx_ms_ = millis();
   this->last_seat_poll_ms_ = millis();  // initial polls already request toilet-state; defer periodic poll
   this->last_rx_ms_ = millis();         // watchdog baseline
-  ESP_LOGI(TAG, "Handshake complete; ready");
+  LOGI_C(TAG, "Handshake complete; ready");
   this->publish_pairing_("paired");
   this->publish_wash_params_();  // reflect persisted wash params (the toilet doesn't report them)
   this->send_initial_polls_();
@@ -507,14 +667,14 @@ void SensowashSerial::finish_handshake_() {
 
 void SensowashSerial::send_initial_polls_() {
   // Queued and paced by loop(); order follows the captured app behaviour.
-  this->enqueue_command(OP_REQ_SW_VERSION);
-  this->enqueue_command(OP_REQ_HW_VERSION);
-  this->enqueue_command(OP_REQ_SERIAL);
-  this->enqueue_command(OP_REQ_FUNC_CONFIG);
-  this->enqueue_command(OP_REQ_TOILET_STATE);
-  this->enqueue_command(OP_REQ_ERROR_CODES);
-  this->enqueue_command(OP_REQ_DESCALING_STATE);
-  this->enqueue_command(OP_REQ_DESCALING_REMAINING);
+  this->enqueue_system_(OP_REQ_SW_VERSION, {}, "connect read");
+  this->enqueue_system_(OP_REQ_HW_VERSION, {}, "connect read");
+  this->enqueue_system_(OP_REQ_SERIAL, {}, "connect read");
+  this->enqueue_system_(OP_REQ_FUNC_CONFIG, {}, "connect read");
+  this->enqueue_system_(OP_REQ_TOILET_STATE, {}, "connect read");
+  this->enqueue_system_(OP_REQ_ERROR_CODES, {}, "connect read");
+  this->enqueue_system_(OP_REQ_DESCALING_STATE, {}, "connect read");
+  this->enqueue_system_(OP_REQ_DESCALING_REMAINING, {}, "connect read");
 }
 
 void SensowashSerial::reset_connection_() {
@@ -535,7 +695,7 @@ void SensowashSerial::reset_connection_() {
   if (this->ble_rssi_sensor_ != nullptr)
     this->ble_rssi_sensor_->publish_state(NAN);
   if (was_connected) {
-    ESP_LOGI(TAG, "Disconnected");
+    LOGI_C(TAG, "Disconnected");
     for (auto *t : this->on_disconnect_triggers_)
       t->trigger();
   }
@@ -572,15 +732,15 @@ void SensowashSerial::handle_notify_(const uint8_t *data, uint16_t len) {
     uint8_t opcode;
     std::vector<uint8_t> payload;
     if (this->parse_frame_(this->rx_buffer_.data(), total, opcode, payload)) {
-      ESP_LOGI(TAG, "RX %s",
-               format_hex_pretty(std::vector<uint8_t>(this->rx_buffer_.begin(),
-                                                      this->rx_buffer_.begin() + total))
-                   .c_str());
+      LOGI_C(TAG, "Receive: [Toilet] %s %s", describe_rx_(opcode, payload).c_str(),
+             format_hex_pretty(
+                 std::vector<uint8_t>(this->rx_buffer_.begin(), this->rx_buffer_.begin() + total))
+                 .c_str());
       this->dispatch_opcode_(opcode, payload);
       this->rx_buffer_.erase(this->rx_buffer_.begin(), this->rx_buffer_.begin() + total);
     } else {
       // Bad checksum / framing: drop the sync word and resync past it.
-      ESP_LOGW(TAG, "Bad frame (len=%u), resyncing", (unsigned) flen);
+      LOGW_C(TAG, "Bad frame (len=%u), resyncing", (unsigned) flen);
       this->rx_buffer_.erase(this->rx_buffer_.begin(), this->rx_buffer_.begin() + 2);
     }
   }
@@ -608,7 +768,7 @@ void SensowashSerial::dispatch_opcode_(uint8_t opcode, const std::vector<uint8_t
       this->publish_text_(this->software_version_tsensor_, payload);
       break;
     case OP_RESP_SERIAL:
-      // The serial response is BCD/hex digits (e.g. 12 34 56 78 90 12 = "123456789012"), not ASCII.
+      // The serial response is BCD/hex digits (e.g. 21 59 57 06 48 12 = "215957064812"), not ASCII.
       if (this->serial_number_tsensor_ != nullptr) {
         std::string s;
         char b[3];
@@ -656,12 +816,12 @@ void SensowashSerial::handle_time_request_() {
     payload = {25, 1, 1, 12, 0, 0};
   }
   ESP_LOGD(TAG, "Replying to time request (0x2A) with 0x2B");
-  this->enqueue_command(OP_TIME_REPLY, payload);
+  this->enqueue_system_(OP_TIME_REPLY, payload, "time reply");
 }
 
 void SensowashSerial::parse_func_config_(const std::vector<uint8_t> &p) {
   if (p.size() < 3) {
-    ESP_LOGW(TAG, "Short func-config payload (%u)", (unsigned) p.size());
+    LOGW_C(TAG, "Short func-config payload (%u)", (unsigned) p.size());
     return;
   }
   uint8_t b0 = p[0];
@@ -723,7 +883,7 @@ void SensowashSerial::parse_toilet_state_(const std::vector<uint8_t> &p) {
 
   // Holiday mode auto-exits when the toilet is next used: a rising edge on seat occupancy clears it.
   if (occupied && !this->last_seat_occupied_ && this->holiday_active_) {
-    ESP_LOGI(TAG, "Seat used -> exiting Holiday mode");
+    LOGI_C(TAG, "Seat used -> exiting Holiday mode");
     this->holiday_active_ = false;
     if (this->holiday_switch_ != nullptr)
       this->holiday_switch_->publish_state(false);
@@ -777,6 +937,12 @@ void SensowashSerial::parse_descaling_state_(const std::vector<uint8_t> &p) {
     default: txt = "Unknown"; break;
   }
   this->descaling_state_tsensor_->publish_state(txt);
+  // Countdown sync: arm on "running" (covers a descale started from the toilet's own button),
+  // clear on "complete"/"not required" so the dashboard timer resets when the cycle finishes.
+  if (p[0] == 2)
+    this->arm_descale_timer_();
+  else if (p[0] == 0 || p[0] == 3)
+    this->descale_active_ = false;
 }
 
 void SensowashSerial::parse_descaling_remaining_(const std::vector<uint8_t> &p) {

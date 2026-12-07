@@ -1,5 +1,5 @@
 substitutions:
-  build_version: "1.0"
+  build_version: "1.1"
   led_pin: GPIO48   # onboard addressable RGB LED (ESP32-S3-DevKitC-1 = GPIO48; some clones use GPIO38)
 
 esphome:
@@ -8,12 +8,53 @@ esphome:
   project:
     name: "sensowash.bridge"
     version: "${build_version}"
+  # A switch boot-action leaves the ble_client's auto_connect FALSE at boot, so the toilet would never
+  # reconnect until you press Connect. Re-assert it ON after everything has set up (priority -100 =
+  # last) so it reconnects hands-free. No ble_client.connect here on purpose: a forced boot-connect
+  # races the auto-connect and can wedge ("Connection already in progress").
+  on_boot:
+    priority: -100
+    then:
+      - lambda: |-
+          id(ble_auto) = true;
+          id(sensowash_ble)->set_auto_connect(true);
+          // Log why the board last reset, visible in network logs. 1=POWERON 3=SW 4=PANIC
+          // 5=INT_WDT 6=TASK_WDT 7=WDT 9=BROWNOUT 11=USB 12=JTAG 14=PWR_GLITCH 15=CPU_LOCKUP.
+          ESP_LOGW("boot", "*** RESET REASON = %d ***", (int) esp_reset_reason());
 
 esp32:
   board: esp32-s3-devkitc-1
   flash_size: 16MB   # N16R8 board is 16MB; default 4MB left ~12MB unpartitioned. Dual 7.75MB OTA slots.
   framework:
     type: esp-idf
+    # Flash core dump: on any crash (PANIC) a full ELF core dump is written to the coredump partition
+    # and can be decoded over USB afterwards. Optional; remove this block and the partition below if
+    # you don't want it. Decode with (ESP-IDF tools on PATH):
+    #   python -m esp_coredump --port <your-port> --chip esp32s3 info_corefile firmware.elf
+    # See the README "Web server stack fix" section: run patch_httpd_stack.py after installing or
+    # upgrading ESPHome, or the dashboard can occasionally restart the board on page load.
+    sdkconfig_options:
+      CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH: y
+      CONFIG_ESP_COREDUMP_DATA_FORMAT_ELF: y
+      CONFIG_ESP_COREDUMP_CHECK_BOOT: y
+    advanced:
+      include_builtin_idf_components:
+        - espcoredump
+  # 64 KB coredump partition (takes a little from the app slots). A partition-table change must be
+  # flashed over USB; an OTA update will not apply it.
+  partitions:
+    - name: coredump
+      type: data
+      subtype: coredump
+      size: 0x10000
+
+# PSRAM holds the dashboard's 10,000-line Device Log, and nothing else (it is not added to the general
+# heap). Without PSRAM everything still works; the Device Log is just disabled.
+# N16R8 / N8R8 boards have octal PSRAM (below). For an N8R2 board use `mode: quad`, or delete this block.
+# Enabling PSRAM changes the bootloader config, so it must be flashed over USB (OTA silently rolls back).
+psram:
+  mode: octal
+  speed: 80MHz
 
 wifi:
   ssid: !secret wifi_ssid
@@ -27,6 +68,7 @@ logger:
   logs:
     esp32_ble_tracker: INFO   # quiet per-advertisement spam
     sensor: INFO
+    web_server_idf: INFO      # drop "send error: errno 128" (ENOTCONN) spam from dropped SSE/HTTP clients
 ota:
   - platform: esphome
     password: !secret ota_password
@@ -312,7 +354,7 @@ text_sensor:
       name: "Fault Codes"
     pairing_status:
       name: "Pairing Status"
-      entity_category: config
+      entity_category: diagnostic
 
 binary_sensor:
   - platform: sensowash_serial

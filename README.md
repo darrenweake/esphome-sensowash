@@ -9,6 +9,30 @@ ESP32-S3 board, exposing it to Home Assistant as native ESPHome entities.
 - No GPIO wiring required.
 
 - I have used N16R8 so tweak the partition size if you use the 8MB variant.
+- The bundled `config.yaml` enables **octal PSRAM** (N16R8 / N8R8) for the dashboard's Device Log.
+  On an N8R2 board change it to `mode: quad`, or delete the `psram:` block. Without PSRAM everything
+  else works; the Device Log is just disabled.
+
+## Upgrading from v1.0
+
+- **Flash over USB once.** v1.1 adds PSRAM and a core-dump partition, which change the bootloader
+  config and partition table. An OTA update cannot apply those and silently rolls back to the old
+  firmware. After this one USB flash, OTA works as before.
+- **Run the web server stack fix** (see [below](#web-server-stack-fix)) before building.
+- Have your pairing key in `secrets.yaml` before you flash. The partition change may wipe the copy
+  saved in flash; with the key configured, the bridge re-pairs by itself.
+
+## What's new in v1.1
+
+- **Device Log** on the dashboard: the last 10,000 log lines, with search and level / source / time
+  filters (needs PSRAM).
+- **System Resources** card: RAM, flash app-slot usage and the flash partition map.
+- **Descaling countdown** banner while a descale is running.
+- Settings such as Night Light are polled, so the dashboard and Home Assistant show their real state.
+- Bluetooth reconnects to the toilet automatically after a reboot.
+- Plain-English Transmit / Receive logs, tagged by where each command came from.
+- "Pairing Status" is a diagnostic entity, so Home Assistant accepts it.
+- Fix for an occasional restart when the dashboard loads (see the stack fix below).
 
 ## Install
 
@@ -19,7 +43,7 @@ ESPHome fetches it at compile time — no manual file copying:
 
 ```yaml
 external_components:
-  - source: github://darrenweake/esphome-sensowash@v1.0
+  - source: github://darrenweake/esphome-sensowash@v1.1
     components: [sensowash_serial, web_dashboard]
     refresh: never      # pin the tag for reproducible builds
 ```
@@ -49,6 +73,8 @@ components/sensowash_serial/
 ├── sensor/                # descaling remaining (days)
 ├── binary_sensor/         # seat occupied (occupancy)
 └── text_sensor/           # serial no., SW/HW version, descaling state, fault codes
+components/web_dashboard/  # optional standalone dashboard served at "/"
+patch_httpd_stack.py       # raises ESPHome's web server stack (see "Web server stack fix")
 ```
 
 ## Setup — step by step
@@ -68,6 +94,23 @@ committed) and fill in:
 | `toilet_mac` | your toilet's BLE MAC — find it with a phone BLE scanner (nRF Connect, LightBlue) |
 | `ota_password` | any password you choose; needed for future wireless updates |
 | `handshake_key` | your toilet's 8-hex-char key **if you know it**. If you don't, leave it for now and follow step 4. |
+
+### Web server stack fix
+
+ESPHome's built-in web server runs with a small (~4 KB) task stack, and a full dashboard page load
+can occasionally overflow it, which restarts the board. ESPHome has no setting for this, so
+[`patch_httpd_stack.py`](patch_httpd_stack.py) raises it in your installed copy of ESPHome. Run it
+with the same Python that runs ESPHome, **once after installing and again after every ESPHome
+upgrade** (an upgrade undoes it), then do a clean build:
+
+```bash
+python patch_httpd_stack.py
+esphome clean config.yaml
+```
+
+It is safe to run more than once. If you use the Home Assistant ESPHome add-on you can't patch it
+this way; the dashboard still works, but may occasionally restart the board on page load. Builds
+that leave out `web_dashboard` don't need the fix.
 
 ### 2. Flash the board (first time must be over USB)
 
