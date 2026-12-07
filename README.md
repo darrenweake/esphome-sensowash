@@ -67,12 +67,12 @@ straight from the checkout. Follow the step-by-step setup below.
 components/sensowash_serial/
 ├── __init__.py            # hub: schema, codegen, ble_client wiring, connect/disconnect triggers
 ├── sensowash_serial.{h,cpp}  # handshake state machine, frame build/parse, command queue, parsers
-├── button/                # lid toggle, nozzle clean, holiday mode, descaling (diagnostic)
-├── switch/                # auto lid open/close, feedback tones, energy saving
-├── select/                # night light, dryer, seat temperature
-├── sensor/                # descaling remaining (days)
+├── button/                # lid toggle, rear/lady wash, stop, nozzle clean, tank drain, descaling
+├── switch/                # auto lid open/close, feedback tones, energy saving, comfort wash, holiday mode
+├── select/                # night light, dryer, seat temp, water flow, nozzle position, wash water temp
+├── sensor/                # descaling remaining (days), BLE signal strength
 ├── binary_sensor/         # seat occupied (occupancy)
-└── text_sensor/           # serial no., SW/HW version, descaling state, fault codes
+└── text_sensor/           # serial no., SW/HW version, descaling state, fault codes, pairing status
 components/web_dashboard/  # optional standalone dashboard served at "/"
 patch_httpd_stack.py       # raises ESPHome's web server stack (see "Web server stack fix")
 ```
@@ -202,22 +202,38 @@ like first-time pairing (see [Pair with the toilet](#4-pair-with-the-toilet) abo
 
 ## Entities
 
-| Platform | Entity | Opcode / source |
-|---|---|---|
-| button | Lid Toggle | `0x09` |
-| button | Nozzle Self-Clean / Manual Clean | `0x60` / `0x61` |
-| button | Holiday Mode / Tank Drain (EN1717) | `0x62 [01]` / `0x62 [00]` |
-| button | Start Descaling | `0x63` |
-| switch | Auto Lid Open / Close | `0x43` / `0x44`, state from func config byte1 bit0/1 |
-| switch | Feedback Tones | `0x40`, state from func config byte0 bit0 |
-| switch | Energy Saving | `0x47`, optimistic tracking (see note) |
-| select | Night Light (Off/On/Auto) | `0x41 [0/1/2]` |
-| select | Dryer (Off/Low/Warm/Hot) | Off→`0x01`, else `0x04 [1/2/3]` |
-| select | Seat Temperature (Off/Low/Warm/Hot) | `0x25 [0-3]` |
-| sensor | Descaling Remaining (d) | `0x66` response (2-byte BE) |
-| binary_sensor | Seat Occupied (occupancy) | toilet state `0x53` byte0 bit2 |
-| text_sensor | Serial / SW ver / HW ver | `0x59` / `0x57` / `0x5B` |
-| text_sensor | Descaling State / Fault Codes | `0x65` / `0x55` |
+Every entity is optional: add only the keys you want under each platform (see
+[`config.yaml`](config.yaml) for all of them).
+
+| Platform | Key | Entity | Opcode / source |
+|---|---|---|---|
+| button | `lid_toggle` | Lid Toggle | `0x09` |
+| button | `rear_wash` / `lady_wash` | Rear Wash / Lady Wash | `0x02` / `0x03` + current wash settings (see note) |
+| button | `wash_stop` | Stop Wash | `0x01` |
+| button | `nozzle_self_clean` / `nozzle_manual_clean` | Nozzle Self-Clean / Manual Clean | `0x60` / `0x61` |
+| button | `tank_drain_en1717` | Tank Drain (EN1717) | `0x62 [00]` |
+| button | `descaling` | Start Descaling | `0x63` (also starts the dashboard countdown) |
+| switch | `auto_lid_open` / `auto_lid_close` | Auto Lid Open / Close | `0x43` / `0x44`, state from func config byte0 bit6 / bit7 |
+| switch | `beep` | Feedback Tones | `0x40`, state from func config byte0 bit0 |
+| switch | `energy_saving` | Energy Saving | `0x47`, optimistic tracking (see note) |
+| switch | `comfort_wash` | Comfort (oscillating) Wash | `0x20 [0/1]`, state from func config byte1 bits2-3 |
+| switch | `holiday_mode` | Holiday Mode | ON sends `0x62 [01]` (drains the tank), optimistic (see note) |
+| select | `night_light` | Night Light (Off/On/Auto) | `0x41 [0/1/2]`, state from func config byte0 bits2-3 |
+| select | `dryer` | Dryer (Off/Low/Warm/Hot) | Off→`0x01`, else `0x04 [1/2/3]` |
+| select | `seat_temperature` | Seat Temperature (Off/Low/Warm/Hot) | `0x25 [0-3]`, state from func config byte2 bits4-5 |
+| select | `water_flow` | Water Flow (Low/Medium/High) | `0x22 [0-2]` |
+| select | `nozzle_position` | Nozzle Position (1-5) | `0x21 [0-4]` |
+| select | `wash_water_temperature` | Wash Water Temp (Off/Low/Medium/High) | `0x23 [0-3]` |
+| sensor | `descaling_remaining` | Descaling Remaining (d) | `0x69` request → `0x66` response (2-byte BE) |
+| sensor | `ble_rssi` | BLE Signal (dBm, diagnostic) | read from the BLE link every 10 s |
+| binary_sensor | `seat_occupied` | Seat Occupied (occupancy) | toilet state `0x53` byte0 bit2 |
+| text_sensor | `serial_number` / `software_version` / `hardware_version` | Serial / SW ver / HW ver | `0x59` / `0x57` / `0x5B` |
+| text_sensor | `descaling_state` / `fault_codes` | Descaling State / Fault Codes | `0x65` / `0x55` |
+| text_sensor | `pairing_status` | Pairing Status (diagnostic) | bridge state: `offline` / `connecting` / `awaiting_key` / `paired` |
+
+Function config (`0x51`), toilet state (`0x53`) and descaling state (`0x65`) are polled every
+30 s while connected, so settings changed on the toilet itself show up in the dashboard and Home
+Assistant.
 
 ### Notes
 
@@ -225,6 +241,10 @@ like first-time pairing (see [Pair with the toilet](#4-pair-with-the-toilet) abo
   next `0x51` readback report OFF, so the firmware trusts the local state after sending the
   command (seeded once from byte3 on first connect).
 - **Dryer** has speed control in this protocol —  speed 1,2,3 + stop.
+- **Rear / Lady Wash** send the current Water Flow, Nozzle Position, Wash Water Temp and Comfort
+  Wash settings with the start command, so set those selects first.
+- **Holiday Mode** is tracked optimistically: the toilet never reports it, so the switch turns
+  itself off again the next time the seat is used.
 - **Hardware Version** is not always answered by this toilet's firmware; the entity stays unknown
   if no response arrives.
 - All command writes are write-without-response, paced ~130 ms apart through an outbound queue.
